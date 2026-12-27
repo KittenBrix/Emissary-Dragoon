@@ -13,7 +13,7 @@ index 24fd172..aeafb5c 100644
  
  [target.'cfg(windows)'.dependencies]
 diff --git a/crates/dragoon-capi/include/dragoon.h b/crates/dragoon-capi/include/dragoon.h
-index 5c6d6a1..12bfc5a 100644
+index 5c6d6a1..4ef60fa 100644
 --- a/crates/dragoon-capi/include/dragoon.h
 +++ b/crates/dragoon-capi/include/dragoon.h
 @@ -216,6 +216,7 @@ dragoon_engine *dragoon_ppc_new(const dragoon_options *options, const dragoon_pp
@@ -24,7 +24,7 @@ index 5c6d6a1..12bfc5a 100644
  dragoon_engine *dragoon_ppc_memory_new(const dragoon_options *options, const dragoon_ppc_registers *registers,
                                         const dragoon_compute estimates[2], const dragoon_ppc_memory *memory);
  
-@@ -242,6 +243,12 @@ typedef struct dragoon_interp_options {
+@@ -242,10 +243,17 @@ typedef struct dragoon_interp_options {
      const dragoon_fast_window *fast_window;
      const dragoon_interp_chain *chains;
      size_t chain_count;
@@ -37,6 +37,12 @@ index 5c6d6a1..12bfc5a 100644
  } dragoon_interp_options;
  
  /* Like dragoon_ppc_new and dragoon_ppc_memory_new, using the threaded C interpreter backend. Emits bytecode into
+- * non-executable data memory (never allocates executable memory) and pins r1 and r3 in host CPU registers. */
++ * non-executable data memory (never allocates executable memory) and pins r1 and r3 in host CPU registers. These give NULL
++ * if the process has no address space for the table (see `link_count`) and `memory`: ask for less then. */
+ dragoon_engine *dragoon_ppc_interp_new(const dragoon_options *options, const dragoon_ppc_registers *registers,
+                                        const dragoon_compute estimates[2]);
+ dragoon_engine *dragoon_ppc_interp_memory_new(const dragoon_options *options, const dragoon_ppc_registers *registers,
 diff --git a/crates/dragoon-capi/src/arm64.rs b/crates/dragoon-capi/src/arm64.rs
 index ed7d783..0c517d2 100644
 --- a/crates/dragoon-capi/src/arm64.rs
@@ -76,7 +82,7 @@ index ed7d783..0c517d2 100644
  struct Marked(Host, Option<ByteMap>);
  
 diff --git a/crates/dragoon-capi/src/lib.rs b/crates/dragoon-capi/src/lib.rs
-index e0192ed..bbe8d66 100644
+index e0192ed..c8decdb 100644
 --- a/crates/dragoon-capi/src/lib.rs
 +++ b/crates/dragoon-capi/src/lib.rs
 @@ -3,18 +3,21 @@
@@ -96,7 +102,8 @@ index e0192ed..bbe8d66 100644
 +use dragoon_ir::guest::{Base, ByteMap};
  use dragoon_ir::{Live, Shape};
  use dragoon_runtime::faults::Guarded;
- use dragoon_runtime::os::Sparse;
+-use dragoon_runtime::os::Sparse;
++use dragoon_runtime::os::{PAGE, Reserved, Sparse};
  use dragoon_runtime::{Direct, Exit, Handlers, Layout, Links, Loaded, Why};
 -use dragoon_x64::{Compiler, Pipe, Quick, Tuning};
  pub use ppc::*;
@@ -157,16 +164,18 @@ index e0192ed..bbe8d66 100644
          low: s.low,
          leave_on_fault: s.leave_on_fault,
      });
-@@ -313,7 +337,7 @@ fn x64_slow(
+@@ -313,7 +337,9 @@ fn x64_slow(
          memory: options.memory as usize,
          threads: options.threads as usize,
          begin: options.begin,
 -        backend: Box::new(move |setup| Box::new(Compiler::with(setup, Tuning { thorough_registers: true }, quick))),
-+        backend: Box::new(move |setup| Box::new(dragoon_x64::Compiler::with(setup, dragoon_x64::Tuning { thorough_registers: true }, quick))),
++        backend: Box::new(move |setup| {
++            Box::new(dragoon_x64::Compiler::with(setup, dragoon_x64::Tuning { thorough_registers: true }, quick))
++        }),
      };
      let engine = Box::into_raw(Box::new(Engine::new(decoder, config)));
      if let Some(s) = slow {
-@@ -325,12 +349,13 @@ fn x64_slow(
+@@ -325,18 +351,24 @@ fn x64_slow(
      engine
  }
  
@@ -182,7 +191,18 @@ index e0192ed..bbe8d66 100644
      helpers: Vec<Compute>,
      slow: Option<SlowHandlers>,
      pinned: [Option<dragoon_ir::guest::Reg>; 2],
-@@ -345,7 +370,7 @@ fn interp_slow(
+     fast_window: Option<dragoon_interp::FastWindow>,
+     chains: Vec<dragoon_interp::CustomChain>,
+ ) -> *mut Engine {
++    // The engine needs both and panics without: a system that gives little address space (iOS) may refuse them.
++    let sizes = [code.1 as usize * 8, options.memory as usize + (4 << 20)];
++    if sizes.map(|size| Reserved::try_new(size.next_multiple_of(PAGE))).iter().any(Option::is_none) {
++        return std::ptr::null_mut();
++    }
+     let at = options.layout;
+     let layout = Layout {
+         cycles: at.cycles,
+@@ -345,7 +377,7 @@ fn interp_slow(
          next: at.next,
          bases: decoder.guest().spaces.iter().filter(|s| !s.flat()).map(|_| at.memory).collect(),
          stop: Some(at.stop),
@@ -191,7 +211,7 @@ index e0192ed..bbe8d66 100644
          patch: true,
          counts: !options.uncounted,
          calls: (at.calls != 0).then_some(at.calls),
-@@ -359,7 +384,7 @@ fn interp_slow(
+@@ -359,7 +391,7 @@ fn interp_slow(
          .map(|s| dragoon_interp::Quick {
              user: options.user as usize,
              store: s.fast_store,
@@ -201,7 +221,7 @@ index e0192ed..bbe8d66 100644
              low: s.low,
              leave_on_fault: s.leave_on_fault,
 diff --git a/crates/dragoon-capi/src/ppc.rs b/crates/dragoon-capi/src/ppc.rs
-index 03b4063..a5c1397 100644
+index 03b4063..9b58561 100644
 --- a/crates/dragoon-capi/src/ppc.rs
 +++ b/crates/dragoon-capi/src/ppc.rs
 @@ -1,12 +1,11 @@
@@ -210,11 +230,11 @@ index 03b4063..a5c1397 100644
 -    x64_slow,
  };
  use dragoon_engine::{Context, Decoder, Engine};
++use dragoon_interp::Pipe;
  use dragoon_ir::guest::{Base, ByteMap, Reg, Space, Storage};
  use dragoon_ir::{Around, Function, Guest, Shape, Type};
  use dragoon_ppc::{Liveness, Offsets};
 -use dragoon_x64::Pipe;
-+use dragoon_interp::Pipe;
  
  /// 32-bit PowerPC code with paired singles, for the engine.
  struct Decode {
@@ -253,6 +273,71 @@ index 03b4063..a5c1397 100644
  }
  
  /// A field of the condition register as four bits.
+diff --git a/crates/dragoon-capi/tests/address_space.rs b/crates/dragoon-capi/tests/address_space.rs
+new file mode 100644
+index 0000000..ebd6db0
+--- /dev/null
++++ b/crates/dragoon-capi/tests/address_space.rs
+@@ -0,0 +1,59 @@
++//! With too little address space for the table of all code, an interpreter gives NULL, and one for less code still works.
++//! (On its own, as it takes nearly all address space of the process.)
++#![cfg(all(unix, target_pointer_width = "64"))]
++#![allow(unsafe_code)]
++
++use dragoon_capi::*;
++use dragoon_runtime::Exit;
++use dragoon_runtime::os::Reserved;
++use std::ffi::c_void;
++use std::ptr::null;
++
++unsafe extern "C" fn fetch(_: *mut c_void, _: u64, _: *mut u32) -> bool {
++    false
++}
++
++unsafe extern "C" fn estimate(_: *mut u8, _: *const Exit, x: u64, _: u64, _: u64, _: u64) -> u64 {
++    x
++}
++
++#[test]
++fn too_little_address_space_gives_null() {
++    let layout = Offsets { cycles: 0, deadline: 8, pc: 16, next: 24, stop: 39, table: 40, memory: 48, calls: 0 };
++    let options = Options {
++        layout,
++        user: std::ptr::null_mut(),
++        fetch,
++        memory: 32 << 20,
++        threads: 0,
++        margin: false,
++        uncounted: false,
++        begin: None,
++        isolated: true,
++        liveness: 0,
++    };
++    let registers =
++        Registers { gpr: 64, fpr: 192, cr: 704, lr: 736, ctr: 740, ca: 744, gqr: 748, reserve: 780, reserved: 784 };
++    let new = |link_start, link_count| {
++        let extra = InterpOptions { fast_window: null(), chains: null(), chain_count: 0, link_start, link_count };
++        unsafe { dragoon_ppc_interp_memory_new_ex(&options, &registers, &[estimate; 2], null(), &extra) }
++    };
++
++    // 4 GiB stay free, half of what the whole table takes.
++    let kept = Reserved::new(4 << 30);
++    let mut taken = vec![];
++    for shift in (31..47).rev() {
++        while let Some(space) = Reserved::try_new(1 << shift) {
++            taken.push(space);
++        }
++    }
++    drop(kept);
++    let (all, some) = (new(0, 0), new(0x8000_0000, 1 << 27));
++    drop(taken);
++    assert!(all.is_null());
++    assert!(!some.is_null());
++    unsafe { dragoon_free(some) };
++    let all = new(0, 0);
++    assert!(!all.is_null());
++    unsafe { dragoon_free(all) };
++}
 diff --git a/crates/dragoon-capi/tests/header.rs b/crates/dragoon-capi/tests/header.rs
 index 1a95a50..97696a7 100644
 --- a/crates/dragoon-capi/tests/header.rs
@@ -332,3 +417,19 @@ index 0b662aa..93f71e3 100644
  /// Handles faults in compiled code from now on, on all threads. Leaves all other faults to whoever handled them before.
  #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
  pub fn catch() {
+diff --git a/crates/dragoon-runtime/src/os.rs b/crates/dragoon-runtime/src/os.rs
+index 55d6c58..4f97d3d 100644
+--- a/crates/dragoon-runtime/src/os.rs
++++ b/crates/dragoon-runtime/src/os.rs
+@@ -43,6 +43,11 @@ impl Reserved {
+         Self::reserve(0, size).unwrap_or_else(|| panic!("no address space: {}", std::io::Error::last_os_error()))
+     }
+ 
++    /// The same. None if there is not as much address space: [`std::io::Error::last_os_error`] says more.
++    pub fn try_new(size: usize) -> Option<Self> {
++        Self::reserve(0, size)
++    }
++
+     /// The same at this address, a multiple of 64 KiB. None if something is there.
+     pub fn at(address: usize, size: usize) -> Option<Self> {
+         Self::reserve(address, size)

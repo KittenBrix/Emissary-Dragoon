@@ -47,6 +47,10 @@
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#include <cerrno>
+#endif
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -78,7 +82,14 @@ constexpr uint32_t kReturnSentinel = 0xFFFFFFFCu;
 constexpr bool kInterpOnly = true;
 constexpr uint32_t kLinkStart = 0x80000000u;
 constexpr uint32_t kLinkCount = 1u << 27;
-constexpr uint64_t kCodeMemory = 128ull << 20;  // not tuned: a guess, for Jetsam's sake (BRAWL_DRAGOON_MEMORY_MB)
+constexpr uint32_t kLinkCountRam = 0x14000000u / 4u;   // both memories, 0x80000000-0x93FFFFFF
+constexpr uint32_t kLinkCountMem1 = 0x01800000u / 4u;  // the first one
+uint32_t g_linkCount = kLinkCount;
+// Only pages in use count against the app's memory limit, so this caps what the code can grow to. Half of it is kept
+// from code compiled ahead; when all is used, everything is dropped and compiled again, a stutter. Not measured on a
+// device (BRAWL_DRAGOON_MEMORY_MB changes it).
+constexpr uint64_t kCodeMemory = 128ull << 20;
+constexpr uint64_t kLeastCodeMemory = 48ull << 20;  // the engine wants more than 4 MiB for each thread, at most 8
 #else
 constexpr bool kInterpOnly = false;
 constexpr uint64_t kCodeMemory = 256ull << 20;
@@ -1539,9 +1550,19 @@ HookSlot& GetOrCreateSlotLocked(uint32_t addr) {
     return slot;
 }
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+void WarnHook(uint32_t addr) {
+    if (addr - kLinkStart < g_linkCount * 4u) return;
+    RT_LOGF("dragoon", "WARNING: the hook at 0x%08X is outside the interpreter's table: the game's own code runs instead\n", addr);
+}
+#endif
+
 void SyncSlotLocked(const HookSlot& slot) {
     if (!g_engine) return;
     if (slot.active) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        WarnHook(slot.addr);
+#endif
         dragoon_hook_stop(g_engine, slot.addr, slot.reason);
     } else {
         dragoon_unhook(g_engine, slot.addr);
@@ -2327,7 +2348,7 @@ void Initialize() {
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     if (const char* megabytes = std::getenv("BRAWL_DRAGOON_MEMORY_MB")) {
         const int value = std::atoi(megabytes);
-        if (value >= 48 && value <= 512) opts.memory = static_cast<uint64_t>(value) << 20;
+        if (value >= static_cast<int>(kLeastCodeMemory >> 20) && value <= 512) opts.memory = static_cast<uint64_t>(value) << 20;
     }
 #endif
     const unsigned hw = std::thread::hardware_concurrency();
@@ -2473,7 +2494,33 @@ void Initialize() {
             kLinkCount,
 #endif
         };
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        // What the system gives an app differs: less, step by step, before the game can't start at all. Code without an
+        // entry in the table still runs, one instruction at a time, but a hook there is never seen (WarnHook).
+        dragoon_interp_options attempt = interpOpts;
+        const std::pair<uint32_t, uint64_t> steps[] = {
+            {kLinkCount, opts.memory}, {kLinkCountRam, kLeastCodeMemory}, {kLinkCountMem1, kLeastCodeMemory}};
+        for (const auto& [count, memory] : steps) {
+            attempt.link_count = count;
+            g_linkCount = count;
+            opts.memory = memory;
+            errno = 0;
+            g_engine = dragoon_ppc_interp_memory_new_ex(&opts, &regs, estimates, &mem, &attempt);
+            const int error = errno;
+            RT_LOGF("dragoon", "interpreter %s: %u MiB of address space for the table of 0x%08X-0x%08X, %u MiB for code%s%s\n",
+                    g_engine ? "ready" : "refused", count >> 17, kLinkStart, kLinkStart + count * 4u - 1u,
+                    static_cast<unsigned>(memory >> 20), g_engine ? "" : ": ", g_engine ? "" : std::strerror(error));
+            if (g_engine) break;
+        }
+        RT_LOGF("dragoon", "%zu MiB left before the app's memory limit\n", os_proc_available_memory() >> 20);
+        if (!g_engine) {
+            throw std::runtime_error("The game needs more address space than iOS gives this app (96 MiB in two pieces "
+                                     "were refused). Closing other apps does not help; the app may need the entitlement "
+                                     "com.apple.developer.kernel.extended-virtual-addressing.");
+        }
+#else
         g_engine = dragoon_ppc_interp_memory_new_ex(&opts, &regs, estimates, &mem, &interpOpts);
+#endif
     } else {
         g_engine = dragoon_ppc_memory_new(&opts, &regs, estimates, &mem);
     }

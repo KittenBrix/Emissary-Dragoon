@@ -61,6 +61,7 @@
 #endif
 #if defined(__APPLE__) && TARGET_OS_IPHONE && defined(MKW_IOS_EMBEDDED)
 #include <dispatch/dispatch.h>  // dispatch_sync_f: hops aurora_initialize's SDL video init onto the main thread
+#include "ios/engine_log.h"
 #endif
 #if defined(__SWITCH__)
 #include <SDL3/SDL_hints.h>
@@ -527,6 +528,9 @@ void WriteTranscriptQueue(ProcessTranscriptState& state) {
         }
         for (const auto& chunk : batch) {
             WriteTranscriptMirror(chunk.mirrorFd, chunk.data);
+#if defined(MKW_IOS_EMBEDDED)
+            EngineLog::Output(chunk.data.data(), chunk.data.size());
+#endif
             WriteProcessTranscriptChunk(state, chunk.data.data(), chunk.data.size());
         }
         batch.clear();

@@ -6,6 +6,7 @@
 // PPO_ENGINE_UNAVAILABLE.
 #if defined(MKW_IOS_EMBEDDED)
 
+#include "engine_log.h"
 #include "ppo_engine.h"
 
 #include "aurora_events.h"
@@ -75,10 +76,14 @@ const ppo_engine_info* Info() {
 
 int32_t Start(const ppo_engine_start_args* args) {
     if (args == nullptr || args->size < sizeof(ppo_engine_start_args) || args->data_dir == nullptr) {
+        EngineLog::Line(EngineLog::kError, "dragoon: start has no data folder, or arguments of another version");
         return PPO_ENGINE_FAILED;
     }
     if (g_running.load()) return PPO_ENGINE_BUSY;
-    if (g_used.load()) return PPO_ENGINE_UNAVAILABLE;
+    if (g_used.load()) {
+        EngineLog::Line(EngineLog::kError, "dragoon: one game was played already; the app has to be started again first");
+        return PPO_ENGINE_UNAVAILABLE;
+    }
 
     setenv("WIICOMPILED_DATA_DIR", args->data_dir, 1);
     if (args->runtime_dir != nullptr) setenv("WIICOMPILED_RUNTIME_DIR", args->runtime_dir, 1);
@@ -103,6 +108,7 @@ int32_t Start(const ppo_engine_start_args* args) {
     pthread_attr_destroy(&attributes);
     if (failed != 0) {
         g_running.store(false);
+        EngineLog::Line(EngineLog::kError, "dragoon: no thread for the game");
         return PPO_ENGINE_FAILED;
     }
     g_used.store(true);
@@ -119,7 +125,9 @@ int32_t Stop() {
 
 int32_t Running() { return g_running.load() ? 1 : 0; }
 
-void SetLog(void (*)(int32_t, const char*, void*), void*) {}  // the runtime writes log files of its own
+// What the runtime prints, as in its own console.log. The function must not print to stdout or stderr: while the game
+// runs those are the runtime's pipe, and the line would come back to it.
+void SetLog(EngineLog::Function log, void* user) { EngineLog::Set(log, user); }
 
 int32_t ProbeDisc(const char* image) { return image == nullptr ? 4 : DvdRoot::Probe(std::filesystem::path(image)); }
 
