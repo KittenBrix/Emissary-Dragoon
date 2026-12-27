@@ -1,0 +1,48 @@
+# The Dragoon engine alone in an app, to try it on an iPhone or iPad: README.md. generate.sh makes the Xcode project,
+# engine/ (the build script's output) and link.xcconfig, none of which are committed.
+name: DragoonTest
+options:
+  deploymentTarget:
+    iOS: '15.0'
+configs:
+  Release: release
+configFiles:
+  Release: link.xcconfig
+settings:
+  base:
+    MARKETING_VERSION: '0.1'
+    CURRENT_PROJECT_VERSION: '1'  # raise it for each build put on a device: an install may keep the old program otherwise
+    # (Spelled out, as an XcodeGen without its presets folder sets none of them.)
+    SDKROOT: iphoneos
+    PRODUCT_NAME: $(TARGET_NAME)
+    ALWAYS_SEARCH_USER_PATHS: NO
+    CLANG_ENABLE_MODULES: YES
+    CLANG_ENABLE_OBJC_ARC: YES
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_DEBUG_DYLIB: NO  # the engine needs the program's own __executable_start
+targets:
+  DragoonTest:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: engine/engine-assets
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        # Never the launcher's: an install over it would take its data.
+        PRODUCT_BUNDLE_IDENTIFIER: net.brawlonline.dragoontest
+        TARGETED_DEVICE_FAMILY: '1,2'
+        SUPPORTED_PLATFORMS: iphoneos
+        INFOPLIST_FILE: Sources/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        HEADER_SEARCH_PATHS: $(SRCROOT)/../../../wiicompiled/runtime/src/ios
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/engine
+        DEAD_CODE_STRIPPING: NO
+        OTHER_LDFLAGS: >-
+          $(inherited) -lppo_engine_dragoon $(ENGINE_LINK_FLAGS) -lc++ -lz -lbz2 -liconv
+          -framework UIKit -framework Foundation -framework AVFoundation -framework AudioToolbox -framework CoreAudio
+          -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework CoreMotion -framework CoreHaptics
+          -framework GameController -framework Metal -weak_framework MetalFX -framework QuartzCore -framework OpenGLES
+          -framework CoreBluetooth -framework Security -framework IOKit -framework UniformTypeIdentifiers
