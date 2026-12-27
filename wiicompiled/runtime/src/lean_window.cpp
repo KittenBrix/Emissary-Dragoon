@@ -25,6 +25,15 @@ extern "C" uint32_t HorizonLeanWindowBack(uint8_t* target, uint64_t size);
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE && !defined(MKW_LEAN_WINDOW_VM_REMAP)
+#define MKW_LEAN_WINDOW_VM_REMAP 1  // the iOS sandbox refuses shm_open; tests/lean_window_tests.cpp uses it on macOS too
+#endif
+#endif
+#if defined(MKW_LEAN_WINDOW_VM_REMAP)
+#include <mach/mach.h>
+#endif
 #endif
 
 namespace LeanWindow {
@@ -145,6 +154,34 @@ uint32_t Commit(uint8_t* at, uint64_t size) {
     return mprotect(at, size, PROT_READ | PROT_WRITE) == 0 ? 0u : static_cast<uint32_t>(errno);
 }
 
+#if defined(MKW_LEAN_WINDOW_VM_REMAP)
+
+// No file descriptor: anonymous memory, mapped again at each view (copy = false: the same pages, not a copy). The first
+// mapping goes at the end; the views keep the pages.
+bool MapSharedViews(uint64_t size, const View* views, int count, std::string* error, int* outFd) {
+    if (outFd) *outFd = -1;
+    const vm_map_t task = mach_task_self();
+    vm_address_t object = 0;
+    kern_return_t result = vm_allocate(task, &object, static_cast<vm_size_t>(size), VM_FLAGS_ANYWHERE);
+    if (result != KERN_SUCCESS) {
+        *error = std::string("vm_allocate failed (") + mach_error_string(result) + ")";
+        return false;
+    }
+    for (int i = 0; i < count && result == KERN_SUCCESS; ++i) {
+        vm_address_t at = reinterpret_cast<vm_address_t>(views[i].at);
+        vm_prot_t current = VM_PROT_NONE, maximum = VM_PROT_NONE;
+        // VM_FLAGS_OVERWRITE replaces part of the window's own PROT_NONE reservation, nothing else.
+        result = vm_remap(task, &at, static_cast<vm_size_t>(views[i].length), 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                          task, object + static_cast<vm_address_t>(views[i].offset), FALSE, &current, &maximum,
+                          VM_INHERIT_NONE);
+        if (result != KERN_SUCCESS) *error = std::string("vm_remap failed (") + mach_error_string(result) + ")";
+    }
+    vm_deallocate(task, object, static_cast<vm_size_t>(size));
+    return result == KERN_SUCCESS;
+}
+
+#else
+
 bool MapSharedViews(uint64_t size, const View* views, int count, std::string* error, int* outFd) {
     if (outFd) *outFd = -1;
     const auto fail = [&](const char* what, int fd) {
@@ -188,6 +225,8 @@ bool MapSharedViews(uint64_t size, const View* views, int count, std::string* er
     }
     return true;
 }
+
+#endif
 
 uint32_t Protect(uint8_t* at, uint64_t size, bool writable) {
     return mprotect(at, size, writable ? PROT_READ | PROT_WRITE : PROT_READ) == 0 ? 0u : static_cast<uint32_t>(errno);
