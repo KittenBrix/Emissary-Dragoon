@@ -1,0 +1,334 @@
+diff --git a/crates/dragoon-capi/Cargo.toml b/crates/dragoon-capi/Cargo.toml
+index 24fd172..aeafb5c 100644
+--- a/crates/dragoon-capi/Cargo.toml
++++ b/crates/dragoon-capi/Cargo.toml
+@@ -17,6 +17,9 @@ dragoon-interp = { path = "../dragoon-interp" }
+ dragoon-ir = { path = "../dragoon-ir" }
+ dragoon-ppc = { path = "../dragoon-ppc" }
+ dragoon-runtime = { path = "../dragoon-runtime" }
++
++# The JIT is for x86-64 only. Elsewhere there is the interpreter.
++[target.'cfg(target_arch = "x86_64")'.dependencies]
+ dragoon-x64 = { path = "../dragoon-x64" }
+ 
+ [target.'cfg(windows)'.dependencies]
+diff --git a/crates/dragoon-capi/include/dragoon.h b/crates/dragoon-capi/include/dragoon.h
+index 5c6d6a1..12bfc5a 100644
+--- a/crates/dragoon-capi/include/dragoon.h
++++ b/crates/dragoon-capi/include/dragoon.h
+@@ -216,6 +216,7 @@ dragoon_engine *dragoon_ppc_new(const dragoon_options *options, const dragoon_pp
+ 
+ /* Like dragoon_ppc_new, with a checked memory window, slow-path handlers and optional dirty marks. `memory` may be NULL for
+  * the same open 4 GiB space as dragoon_ppc_new. */
++/* (Without a JIT for the host processor, which is x86-64 now, these two give NULL.) */
+ dragoon_engine *dragoon_ppc_memory_new(const dragoon_options *options, const dragoon_ppc_registers *registers,
+                                        const dragoon_compute estimates[2], const dragoon_ppc_memory *memory);
+ 
+@@ -242,6 +243,12 @@ typedef struct dragoon_interp_options {
+     const dragoon_fast_window *fast_window;
+     const dragoon_interp_chain *chains;
+     size_t chain_count;
++    /* Where the guest's code can be, if not everywhere: the first pc (a multiple of 4), and the number of instructions, 0 for
++     * all 4 GiB. dragoon_table takes 8 bytes of address space for each, so 8 GiB for all, which is more than iOS gives an app.
++     * At a pc outside, dragoon_run returns DRAGOON_INTERPRET, even if there is a hook. dragoon_table's first entry is then
++     * for `link_start`. */
++    uint32_t link_start;
++    uint32_t link_count;
+ } dragoon_interp_options;
+ 
+ /* Like dragoon_ppc_new and dragoon_ppc_memory_new, using the threaded C interpreter backend. Emits bytecode into
+diff --git a/crates/dragoon-capi/src/arm64.rs b/crates/dragoon-capi/src/arm64.rs
+index ed7d783..0c517d2 100644
+--- a/crates/dragoon-capi/src/arm64.rs
++++ b/crates/dragoon-capi/src/arm64.rs
+@@ -1,7 +1,7 @@
+-use crate::{Compute, Options, x64};
++use crate::{Compute, Marks, Options, x64};
+ use dragoon_arm64::{FlagsAt, HELPERS, Host, Memory, Offsets, Step};
+ use dragoon_engine::{Context, Decoder, Engine, Fetch};
+-use dragoon_ir::guest::{Base, ByteMap, Space, Storage};
++use dragoon_ir::guest::{ByteMap, Space, Storage};
+ use dragoon_ir::{Around, Function, Guest, Shape, Type};
+ use dragoon_runtime::Exit;
+ use std::ffi::c_void;
+@@ -98,23 +98,6 @@ impl From<&Arm64Registers> for Offsets {
+     }
+ }
+ 
+-/// `dragoon_marks`.
+-#[repr(C)]
+-#[derive(Clone, Copy, Debug)]
+-#[expect(missing_docs, reason = "the header has them")]
+-pub struct Marks {
+-    pub table: i32,
+-    pub shift: u32,
+-    pub beyond: u32,
+-}
+-
+-impl From<&Marks> for ByteMap {
+-    fn from(m: &Marks) -> Self {
+-        let (shift, beyond) = (m.shift.try_into().unwrap(), m.beyond.try_into().unwrap());
+-        Self { base: Base::Zero, offset: m.table, shift, beyond }
+-    }
+-}
+-
+ /// This process's memory, for the interpreter.
+ struct Marked(Host, Option<ByteMap>);
+ 
+diff --git a/crates/dragoon-capi/src/lib.rs b/crates/dragoon-capi/src/lib.rs
+index e0192ed..bbe8d66 100644
+--- a/crates/dragoon-capi/src/lib.rs
++++ b/crates/dragoon-capi/src/lib.rs
+@@ -3,18 +3,21 @@
+ // It takes raw pointers from C.
+ #![allow(unsafe_code)]
+ 
++#[cfg(target_arch = "x86_64")]
+ mod arm64;
+ #[cfg(windows)]
+ mod heaps;
+ mod ppc;
+ 
++#[cfg(target_arch = "x86_64")]
+ pub use arm64::*;
+ use dragoon_engine::{Begin, Config, Decoder, Engine, Event, Fetch, Hook, Replacement};
++use dragoon_interp::Pipe;
++use dragoon_ir::guest::{Base, ByteMap};
+ use dragoon_ir::{Live, Shape};
+ use dragoon_runtime::faults::Guarded;
+ use dragoon_runtime::os::Sparse;
+ use dragoon_runtime::{Direct, Exit, Handlers, Layout, Links, Loaded, Why};
+-use dragoon_x64::{Compiler, Pipe, Quick, Tuning};
+ pub use ppc::*;
+ use std::cell::Cell;
+ use std::collections::HashMap;
+@@ -162,6 +165,25 @@ pub struct InterpOptions {
+     pub fast_window: *const CapiFastWindow,
+     pub chains: *const CapiInterpChain,
+     pub chain_count: usize,
++    pub link_start: u32,
++    pub link_count: u32,
++}
++
++/// `dragoon_marks`.
++#[repr(C)]
++#[derive(Clone, Copy, Debug)]
++#[expect(missing_docs, reason = "the header has them")]
++pub struct Marks {
++    pub table: i32,
++    pub shift: u32,
++    pub beyond: u32,
++}
++
++impl From<&Marks> for ByteMap {
++    fn from(m: &Marks) -> Self {
++        let (shift, beyond) = (m.shift.try_into().unwrap(), m.beyond.try_into().unwrap());
++        Self { base: Base::Zero, offset: m.table, shift, beyond }
++    }
+ }
+ 
+ /// Per-engine slow-path context for checked memory spaces.
+@@ -255,6 +277,7 @@ unsafe extern "C" fn capi_slow_store(state: *mut u8, exit: *const Exit, address:
+     0
+ }
+ 
++#[cfg(target_arch = "x86_64")]
+ /// An engine on this machine, for a guest whose addresses are all plain memory. Its code is in the 4 GiB from `start` on.
+ fn x64(decoder: Box<dyn Decoder>, options: &Options, start: u64, helpers: Vec<Compute>) -> *mut Engine {
+     x64_slow(decoder, options, start, helpers, None)
+@@ -270,6 +293,7 @@ struct SlowHandlers {
+     leave_on_fault: bool,
+ }
+ 
++#[cfg(target_arch = "x86_64")]
+ /// Like [`x64`], with optional slow-path load and store callbacks for checked memory spaces.
+ fn x64_slow(
+     decoder: Box<dyn Decoder>,
+@@ -295,10 +319,10 @@ fn x64_slow(
+         Some(_) => Handlers { load: capi_slow_load, store: capi_slow_store, helpers },
+         None => Handlers { load: no_load, store: no_store, helpers },
+     };
+-    let quick = slow.as_ref().map(|s| Quick {
++    let quick = slow.as_ref().map(|s| dragoon_x64::Quick {
+         user: options.user as usize,
+         store: s.fast_store,
+-        pipe: s.pipe,
++        pipe: s.pipe.map(|p| dragoon_x64::Pipe { mask: p.mask, value: p.value, cur: p.cur, end: p.end }),
+         low: s.low,
+         leave_on_fault: s.leave_on_fault,
+     });
+@@ -313,7 +337,7 @@ fn x64_slow(
+         memory: options.memory as usize,
+         threads: options.threads as usize,
+         begin: options.begin,
+-        backend: Box::new(move |setup| Box::new(Compiler::with(setup, Tuning { thorough_registers: true }, quick))),
++        backend: Box::new(move |setup| Box::new(dragoon_x64::Compiler::with(setup, dragoon_x64::Tuning { thorough_registers: true }, quick))),
+     };
+     let engine = Box::into_raw(Box::new(Engine::new(decoder, config)));
+     if let Some(s) = slow {
+@@ -325,12 +349,13 @@ fn x64_slow(
+     engine
+ }
+ 
+-/// Like [`x64_slow`], using the threaded C interpreter backend (zero executable memory).
++/// Like `x64_slow`, using the threaded C interpreter backend (zero executable memory). `code` is where the guest's code can
++/// be: the first pc, and how many instructions there is an entry for.
+ #[allow(clippy::too_many_arguments)]
+ fn interp_slow(
+     decoder: Box<dyn Decoder>,
+     options: &Options,
+-    start: u64,
++    code: (u64, u32),
+     helpers: Vec<Compute>,
+     slow: Option<SlowHandlers>,
+     pinned: [Option<dragoon_ir::guest::Reg>; 2],
+@@ -345,7 +370,7 @@ fn interp_slow(
+         next: at.next,
+         bases: decoder.guest().spaces.iter().filter(|s| !s.flat()).map(|_| at.memory).collect(),
+         stop: Some(at.stop),
+-        links: Some(Links::Direct(Direct { table: at.table, start, count: 1 << 30, shift: 2, twice: false })),
++        links: Some(Links::Direct(Direct { table: at.table, start: code.0, count: code.1, shift: 2, twice: false })),
+         patch: true,
+         counts: !options.uncounted,
+         calls: (at.calls != 0).then_some(at.calls),
+@@ -359,7 +384,7 @@ fn interp_slow(
+         .map(|s| dragoon_interp::Quick {
+             user: options.user as usize,
+             store: s.fast_store,
+-            pipe: s.pipe.map(|p| dragoon_interp::Pipe { mask: p.mask, value: p.value, cur: p.cur, end: p.end }),
++            pipe: s.pipe,
+             fast_window,
+             low: s.low,
+             leave_on_fault: s.leave_on_fault,
+diff --git a/crates/dragoon-capi/src/ppc.rs b/crates/dragoon-capi/src/ppc.rs
+index 03b4063..a5c1397 100644
+--- a/crates/dragoon-capi/src/ppc.rs
++++ b/crates/dragoon-capi/src/ppc.rs
+@@ -1,12 +1,11 @@
+ use crate::{
+     CapiPipe, Compute, FastStore, InterpOptions, Marks, Options, SlowHandlers, SlowLoad, SlowStore, interp_slow,
+-    x64_slow,
+ };
+ use dragoon_engine::{Context, Decoder, Engine};
+ use dragoon_ir::guest::{Base, ByteMap, Reg, Space, Storage};
+ use dragoon_ir::{Around, Function, Guest, Shape, Type};
+ use dragoon_ppc::{Liveness, Offsets};
+-use dragoon_x64::Pipe;
++use dragoon_interp::Pipe;
+ 
+ /// 32-bit PowerPC code with paired singles, for the engine.
+ struct Decode {
+@@ -181,8 +180,17 @@ pub unsafe extern "C" fn dragoon_ppc_memory_new(
+     memory: *const PpcMemory,
+ ) -> *mut Engine {
+     let (options, r, estimates, mem) = unsafe { (&*options, &*registers, &*estimates, memory.as_ref()) };
+-    let (decode, slow) = ppc_setup(options, r, mem, true);
+-    x64_slow(Box::new(decode), options, 0, estimates.to_vec(), slow)
++    #[cfg(target_arch = "x86_64")]
++    {
++        let (decode, slow) = ppc_setup(options, r, mem, true);
++        crate::x64_slow(Box::new(decode), options, 0, estimates.to_vec(), slow)
++    }
++    // There is no JIT for this processor.
++    #[cfg(not(target_arch = "x86_64"))]
++    {
++        let _ = (options, r, estimates, mem);
++        std::ptr::null_mut()
++    }
+ }
+ 
+ /// An interpreted engine for PowerPC code (threaded C bytecode in non-executable data memory).
+@@ -244,9 +252,13 @@ pub unsafe extern "C" fn dragoon_ppc_interp_memory_new_ex(
+         })
+         .unwrap_or_default();
+     let (decode, slow) = ppc_setup(options, r, mem, false);
++    let code = unsafe { interp.as_ref() }
++        .filter(|ex| ex.link_count != 0)
++        .map_or((0, 1 << 30), |ex| (ex.link_start.into(), ex.link_count));
++    assert!(code.0 % 4 == 0 && code.0 + u64::from(code.1) * 4 <= 1 << 32, "no such code");
+     // Pin PowerPC r1 (stack pointer) in host CPU register `pin0`; r3 stays directly shadowed in `vregs`
+     // to avoid `MovP1ToV` spill traffic on general ALU/load/branch instructions.
+-    interp_slow(Box::new(decode), options, 0, estimates.to_vec(), slow, [Some(Reg(1)), None], fast_window, chains)
++    interp_slow(Box::new(decode), options, code, estimates.to_vec(), slow, [Some(Reg(1)), None], fast_window, chains)
+ }
+ 
+ /// A field of the condition register as four bits.
+diff --git a/crates/dragoon-capi/tests/header.rs b/crates/dragoon-capi/tests/header.rs
+index 1a95a50..97696a7 100644
+--- a/crates/dragoon-capi/tests/header.rs
++++ b/crates/dragoon-capi/tests/header.rs
+@@ -40,7 +40,7 @@ fn the_header_matches() {
+         dragoon_pipe = CapiPipe { mask value cur end }
+         dragoon_fast_window = CapiFastWindow { base len host_offset }
+         dragoon_interp_chain = CapiInterpChain { first_op second_op third_op handler }
+-        dragoon_interp_options = InterpOptions { fast_window chains chain_count }
++        dragoon_interp_options = InterpOptions { fast_window chains chain_count link_start link_count }
+         dragoon_ppc_registers = Registers { gpr fpr cr lr ctr ca gqr reserve reserved }
+         dragoon_ppc_memory = PpcMemory {
+             check_mask check_value offset_mask load store fast_store pipe dirty dirty_in_memory has_msr msr has_pending pending guarded low
+@@ -159,7 +159,10 @@ impl Memory {
+     fn new() -> Self {
+         let (size, flags) = (4 << 30, libc::PROT_READ | libc::PROT_WRITE);
+         unsafe {
++            #[cfg(target_os = "linux")]
+             let file = libc::memfd_create(c"guest".as_ptr(), 0);
++            #[cfg(not(target_os = "linux"))]
++            let file = libc::fileno(libc::tmpfile());
+             assert!(file >= 0 && libc::ftruncate(file, size as i64) == 0);
+             let kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+             let all = libc::mmap(std::ptr::null_mut(), size + 2 * MARGIN, libc::PROT_NONE, kind, -1, 0);
+@@ -1973,7 +1976,7 @@ fn ppc_interp_capi_matches_jit() {
+         }
+     }
+ 
+-    let run_checked = |use_interp: bool| {
++    let run_checked = |use_interp: bool, code: Option<(u32, u32)>| {
+         let mut user = Box::new(User { ram: vec![0u8; 0x1_0000], events: vec![] });
+         let put = |ram: &mut [u8], at: usize, words: &[u32]| {
+             for (i, w) in words.iter().enumerate() {
+@@ -2036,7 +2039,15 @@ fn ppc_interp_capi_matches_jit() {
+         };
+         unsafe {
+             let made = if use_interp {
+-                dragoon_ppc_interp_memory_new(&options, &REGISTERS, &[estimate; 2], &mem)
++                let (link_start, link_count) = code.unwrap_or_default();
++                let extra = InterpOptions {
++                    fast_window: std::ptr::null(),
++                    chains: std::ptr::null(),
++                    chain_count: 0,
++                    link_start,
++                    link_count,
++                };
++                dragoon_ppc_interp_memory_new_ex(&options, &REGISTERS, &[estimate; 2], &mem, &extra)
+             } else {
+                 dragoon_ppc_memory_new(&options, &REGISTERS, &[estimate; 2], &mem)
+             };
+@@ -2060,5 +2071,10 @@ fn ppc_interp_capi_matches_jit() {
+         }
+     };
+ 
+-    assert_eq!(run_checked(true), run_checked(false));
++    let all = run_checked(false, None);
++    assert_eq!(run_checked(true, None), all);
++    // 3. The same with entries for the guest's code only, and with none where it is.
++    assert_eq!(run_checked(true, Some((0x8000_0000, 0x4000))), all);
++    let (event, pc, _, r4, ..) = run_checked(true, Some((0x8000_2000, 0x2000)));
++    assert_eq!((event, pc, r4), (Happened { kind: 2, reason: 0 }, 0x8000_1000, 0));
+ }
+diff --git a/crates/dragoon-runtime/src/faults.rs b/crates/dragoon-runtime/src/faults.rs
+index 0b662aa..93f71e3 100644
+--- a/crates/dragoon-runtime/src/faults.rs
++++ b/crates/dragoon-runtime/src/faults.rs
+@@ -58,6 +58,12 @@ pub fn catch() {
+     ONCE.call_once(|| assert!(!unsafe { AddVectoredExceptionHandler(1, Some(handle)) }.is_null()));
+ }
+ 
++/// Nothing catches faults here, so there is no guarded memory.
++#[cfg(not(all(any(windows, target_os = "linux"), target_arch = "x86_64")))]
++pub fn catch() {
++    unimplemented!("guarded memory needs x86-64 Linux or Windows");
++}
++
+ /// Handles faults in compiled code from now on, on all threads. Leaves all other faults to whoever handled them before.
+ #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+ pub fn catch() {
