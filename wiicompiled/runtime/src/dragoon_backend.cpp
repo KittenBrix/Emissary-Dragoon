@@ -45,6 +45,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
@@ -66,6 +70,19 @@ namespace DragoonBackend {
 namespace {
 
 constexpr uint32_t kReturnSentinel = 0xFFFFFFFCu;
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+// iOS: no JIT (no executable memory), always dragoon-interp. A process there has too little address space for the 8 GiB
+// link table of all pcs: one of 1 GiB for 0x80000000-0x9FFFFFFF, where the game's code is. Any other pc, the return
+// sentinel among them, comes back as DRAGOON_INTERPRET, never as a hook.
+constexpr bool kInterpOnly = true;
+constexpr uint32_t kLinkStart = 0x80000000u;
+constexpr uint32_t kLinkCount = 1u << 27;
+constexpr uint64_t kCodeMemory = 128ull << 20;  // not tuned: a guess, for Jetsam's sake (BRAWL_DRAGOON_MEMORY_MB)
+#else
+constexpr bool kInterpOnly = false;
+constexpr uint64_t kCodeMemory = 256ull << 20;
+#endif
 constexpr uint32_t kReasonReturn = 1u;
 constexpr uint32_t kReasonFirstHook = 2u;
 
@@ -1627,7 +1644,7 @@ void RunEngineLoop(CpuContext* ctx, uint32_t entryAddr, bool startOriginal, bool
 #endif
 
     for (;;) {
-        if (setReturnSentinel && run->dragoon_pc == kReturnSentinel) {
+        if ((setReturnSentinel || kInterpOnly) && run->dragoon_pc == kReturnSentinel) {
             return;
         }
 
@@ -1641,7 +1658,7 @@ void RunEngineLoop(CpuContext* ctx, uint32_t entryAddr, bool startOriginal, bool
         }
 
         if (ev.kind == DRAGOON_INTERPRET) {
-            if (setReturnSentinel && run->dragoon_pc == kReturnSentinel) {
+            if ((setReturnSentinel || kInterpOnly) && run->dragoon_pc == kReturnSentinel) {
                 return;
             }
             if (g_diag) {
@@ -2293,7 +2310,7 @@ void Initialize() {
     }
 
     g_diag = (std::getenv("BRAWL_DRAGOON_DIAG") != nullptr) || (std::getenv("BRAWL_DRAGOON_STATS") != nullptr);
-    const bool useInterp = (std::getenv("BRAWL_DRAGOON_INTERP") != nullptr);
+    const bool useInterp = kInterpOnly || (std::getenv("BRAWL_DRAGOON_INTERP") != nullptr);
 
     dragoon_options opts{};
     opts.layout.cycles = static_cast<int32_t>(offsetof(CpuContext, dragoon_cycles));
@@ -2306,7 +2323,13 @@ void Initialize() {
     opts.layout.calls = static_cast<int32_t>(offsetof(CpuContext, dragoon_calls));
     opts.user = nullptr;
     opts.fetch = DragoonFetch;
-    opts.memory = 256ull << 20;  // 256 MiB code cache
+    opts.memory = kCodeMemory;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (const char* megabytes = std::getenv("BRAWL_DRAGOON_MEMORY_MB")) {
+        const int value = std::atoi(megabytes);
+        if (value >= 48 && value <= 512) opts.memory = static_cast<uint64_t>(value) << 20;
+    }
+#endif
     const unsigned hw = std::thread::hardware_concurrency();
     opts.threads = std::min(8u, std::max(1u, hw / 2u));
     opts.margin = false;
@@ -2445,6 +2468,10 @@ void Initialize() {
             (std::getenv("BRAWL_DRAGOON_NO_LC_FAST") == nullptr) ? &lcWindow : nullptr,
             chains,
             chainCount,
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+            kLinkStart,
+            kLinkCount,
+#endif
         };
         g_engine = dragoon_ppc_interp_memory_new_ex(&opts, &regs, estimates, &mem, &interpOpts);
     } else {
