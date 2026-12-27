@@ -13,6 +13,7 @@
 #endif
 
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <mach-o/dyld.h>
 #include <pwd.h>
 #endif
@@ -82,6 +83,12 @@ std::optional<std::filesystem::path> ExecutableDirectory() noexcept {
     }
     return std::nullopt;
 #else
+#if defined(MKW_IOS_EMBEDDED)
+    // The engine's own files, in a folder of the launcher's app (dragoon_engine.cpp sets the variable).
+    if (const char* directory = std::getenv("WIICOMPILED_RUNTIME_DIR"); directory && *directory) {
+        return std::filesystem::path(directory);
+    }
+#endif
     if (const auto executable = ExecutablePath()) {
 #if defined(__APPLE__)
         // A macOS app's program is <X>.app/Contents/MacOS/<name> (Brawl Online's releases ship Emissary.app, so the
@@ -107,6 +114,16 @@ std::filesystem::path ApplicationDataDirectory(std::string_view applicationName)
         const std::filesystem::path directory = std::filesystem::path(rawPath) / applicationName;
         CoTaskMemFree(rawPath);
         return directory;
+    }
+#elif defined(__APPLE__) && TARGET_OS_IPHONE && defined(MKW_IOS_EMBEDDED)
+    // In the launcher's app: the data directory it gave the engine (dragoon_engine.cpp sets the variable), else the
+    // app's Documents, which the Files app shows.
+    (void)applicationName;
+    if (const char* directory = std::getenv("WIICOMPILED_DATA_DIR"); directory && *directory) {
+        return std::filesystem::path(directory);
+    }
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        return std::filesystem::path(home) / "Documents";
     }
 #elif defined(__APPLE__)
     if (const char* home = std::getenv("HOME"); home && *home) {

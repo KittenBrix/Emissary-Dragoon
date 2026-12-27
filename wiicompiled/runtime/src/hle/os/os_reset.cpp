@@ -8,6 +8,10 @@
 #include "brawl_dirty_memory.h"
 #include "brawl_online_core.h"
 
+#if defined(MKW_IOS_EMBEDDED)
+extern "C" void DragoonEngine_RequestClose();  // src/ios/dragoon_engine.cpp
+#endif
+
 #include <cstdlib>
 #include <cstdio>
 #include <cstdint>
@@ -225,7 +229,12 @@ bool GameShutdown::Begin() noexcept {
         std::this_thread::sleep_for(kShutdownLimit);
         RT_LOGF(RT_TAG_OS, "close: the game did not shut down within %d s: closing anyway\n",
                 static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(kShutdownLimit).count()));
+#if defined(MKW_IOS_EMBEDDED)
+        // In the launcher's app only the game's own thread may end the session: ask it again ("closing now" above).
+        DragoonEngine_RequestClose();
+#else
         ExitForAuroraWindowClose();
+#endif
     }).detach();
     return true;
 }

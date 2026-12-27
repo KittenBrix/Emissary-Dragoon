@@ -56,6 +56,12 @@
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
 #endif
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && TARGET_OS_IPHONE && defined(MKW_IOS_EMBEDDED)
+#include <dispatch/dispatch.h>  // dispatch_sync_f: hops aurora_initialize's SDL video init onto the main thread
+#endif
 #if defined(__SWITCH__)
 #include <SDL3/SDL_hints.h>
 extern "C" void HorizonTrace(const char* text);  // platform/horizon.c: the kernel debug channel
@@ -1499,6 +1505,18 @@ static void TerminateHandler() {
     std::_Exit(EXIT_FAILURE);
 }
 
+// aurora_shutdown, on the thread SDL's video side is: the main thread. In the iOS app the game runs on a thread of
+// its own (src/ios/dragoon_engine.cpp), so its end hands the window back on the main thread.
+static void ShutdownAuroraOnItsThread() {
+#if defined(MKW_IOS_EMBEDDED)
+    if (!pthread_main_np()) {
+        dispatch_sync_f(dispatch_get_main_queue(), nullptr, [](void*) { aurora_shutdown(); });
+        return;
+    }
+#endif
+    aurora_shutdown();
+}
+
 // Runtime entry point: loads the configuration, brings up aurora and runs the game.
 int RuntimeMain(int argc, char** argv) {
 #if defined(_WIN32)
@@ -1836,8 +1854,27 @@ int RuntimeMain(int argc, char** argv) {
         }
 #endif
 
-
-        const AuroraInfo auroraInfo = aurora_initialize(0, nullptr, &auroraConfig);
+        AuroraInfo auroraInfo;
+#if defined(__APPLE__) && TARGET_OS_IPHONE && defined(MKW_IOS_EMBEDDED)
+        // SDL requires video (and so Metal/UIKit window/surface) initialization to happen on the real main
+        // thread on Apple platforms - but src/ios/dragoon_engine.cpp runs this entire function on a detached
+        // background thread, since the launcher's own UI thread must keep running. Hop onto the main thread
+        // synchronously for just this one call (aurora_initialize's SDL_Init lives inside it), then continue
+        // the rest of this function - including the blocking game loop RuntimeMain still drives - on the
+        // background thread as before. dispatch_sync_f (not dispatch_sync/a block) so this compiles as plain
+        // C++ with no Objective-C or Blocks runtime dependency.
+        struct AuroraInitContext {
+            AuroraConfig* config;
+            AuroraInfo result;
+        } auroraInitContext{&auroraConfig, {}};
+        dispatch_sync_f(dispatch_get_main_queue(), &auroraInitContext, [](void* rawContext) {
+            auto* context = static_cast<AuroraInitContext*>(rawContext);
+            context->result = aurora_initialize(0, nullptr, context->config);
+        });
+        auroraInfo = auroraInitContext.result;
+#else
+        auroraInfo = aurora_initialize(0, nullptr, &auroraConfig);
+#endif
         if (auroraInfo.initializationStatus == AURORA_INITIALIZATION_GRAPHICS_UNAVAILABLE) {
             // No graphics API it draws with started (each one's reason is in the [aurora::gpu] lines above): the GPU or
             // its driver has neither Vulkan nor Direct3D 12 (bug report #449, Intel HD Graphics of 2010). Not a crash: no
@@ -1868,7 +1905,7 @@ int RuntimeMain(int argc, char** argv) {
             }
             MarkFatalErrorReported();  // the exit handler's "exited with an error" dialog and crash log are not for this
             SetRuntimeExitCodeImpl(kExitNoGraphicsApi);
-            aurora_shutdown();
+            ShutdownAuroraOnItsThread();
             DiscordPresence::Shutdown();
             ShutdownProcessTranscript();
             return kExitNoGraphicsApi;
@@ -1965,7 +2002,7 @@ int RuntimeMain(int argc, char** argv) {
         DragoonBackend::Shutdown();
 #endif
         WindowPlacementPersistence::Flush(true);
-        aurora_shutdown();
+        ShutdownAuroraOnItsThread();
         DiscordPresence::Shutdown();
         SetRuntimeExitCodeImpl(0);
         ShutdownProcessTranscript();
@@ -1983,7 +2020,7 @@ int RuntimeMain(int argc, char** argv) {
         SetRuntimeExitCodeImpl(1);
         Fiber::GuestFiberManager::Shutdown();
         WindowPlacementPersistence::Flush(true);
-        aurora_shutdown();
+        ShutdownAuroraOnItsThread();
         DiscordPresence::Shutdown();
         ShutdownProcessTranscript();
         return 1;
@@ -1995,7 +2032,7 @@ int RuntimeMain(int argc, char** argv) {
         SetRuntimeExitCodeImpl(1);
         Fiber::GuestFiberManager::Shutdown();
         WindowPlacementPersistence::Flush(true);
-        aurora_shutdown();
+        ShutdownAuroraOnItsThread();
         DiscordPresence::Shutdown();
         ShutdownProcessTranscript();
         return 1;
@@ -2010,6 +2047,14 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
 #elif defined(MKW_ENGINE_MODULE)
 // Windows engine module: src/product/engine_loader.cpp loads it and calls this.
 extern "C" __declspec(dllexport) int SDL_main(int argc, char** argv) {
+    return RuntimeMain(argc, argv);
+}
+#elif defined(MKW_IOS_EMBEDDED)
+// The launcher's app owns main() and UIApplicationMain; src/ios/dragoon_engine.cpp calls RuntimeMain on a thread of its own.
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+// SDL_main.h renames this to SDL_main and supplies the real main(), which runs UIApplicationMain first.
+#include <SDL3/SDL_main.h>
+int main(int argc, char** argv) {
     return RuntimeMain(argc, argv);
 }
 #else

@@ -143,8 +143,13 @@ endif()
 mkw_configure_object_target(mkw_runtime_common)
 target_compile_features(mkw_runtime_common PRIVATE cxx_std_20)
 target_compile_definitions(mkw_runtime_common PRIVATE
-    SDL_MAIN_HANDLED
     _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
+if(NOT MKW_PLATFORM_IOS)
+    # iOS needs SDL3's own main() (SDL_main.h's macro, src/main.cpp) to reach UIApplicationMain;
+    # SDL_MAIN_HANDLED tells SDL_main.h the app already has its own main() and to leave it alone,
+    # which is right everywhere else but leaves SDL's iOS window backend never finished setting up.
+    target_compile_definitions(mkw_runtime_common PRIVATE SDL_MAIN_HANDLED)
+endif()
 target_link_libraries(mkw_runtime_common PRIVATE
     aurora::gx aurora::pad aurora::si aurora::vi aurora::mtx)
 if(MKW_JIT)
@@ -315,7 +320,7 @@ function(mkw_configure_product target)
         target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/dragoon-config")
     endif()
     target_compile_definitions(${target} PRIVATE
-        SDL_MAIN_HANDLED _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION TARGET_PC)
+        $<$<NOT:$<BOOL:${MKW_PLATFORM_IOS}>>:SDL_MAIN_HANDLED> _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION TARGET_PC)
     target_compile_features(${target} PRIVATE cxx_std_20)
     mkw_apply_common_compile_options(${target})
     # The dispatch-table and registration shards compile inside the product target itself and
@@ -466,8 +471,24 @@ if(MKW_DRAGOON)
 else()
     set(MKW_PRODUCT_ENTRY_SOURCES ${MKW_BASE_REGISTRATION_SOURCES})
 endif()
+# MKW_IOS_EMBEDDED (iOS): the engine as a static library an app links, started through ppo_engine_dragoon
+# (src/ios/dragoon_engine.cpp) and not by a main() of its own: the app has UIApplicationMain already.
+option(MKW_IOS_EMBEDDED "iOS: build the engine as a static library for an app" OFF)
 if(MKW_PLATFORM_ANDROID OR (MKW_PLATFORM_WINDOWS AND MKW_ENGINE_MODULE))
     add_library(WiiCompiled SHARED ${MKW_PRODUCT_ENTRY_SOURCES})
+elseif(MKW_PLATFORM_IOS AND MKW_IOS_EMBEDDED)
+    add_library(WiiCompiled STATIC ${MKW_PRODUCT_ENTRY_SOURCES})
+    set(DRAGOON_ENGINE_VERSION "" CACHE STRING "The engine's version, as the launcher's manifest has it; empty for a dev build")
+    target_compile_definitions(mkw_runtime_common PRIVATE MKW_IOS_EMBEDDED=1)
+    # Weak references to translations Dragoon never has. Names of their own: another engine in the same app (Emissary)
+    # may define the plain ones, and a static link would then call its code from here.
+    foreach(entry IN ITEMS 8002E44C 8002EB88 801A81D4 801D7AE4 80282CD4 80283524 80285A6C 803F6150)
+        target_compile_definitions(mkw_runtime_common PRIVATE "func_${entry}_eabi=dragoon_func_${entry}_eabi")
+    endforeach()
+    set_source_files_properties("${MKW_RUNTIME_SOURCE_DIR}/src/ios/dragoon_engine.cpp" PROPERTIES
+        COMPILE_DEFINITIONS "DRAGOON_ENGINE_VERSION=\"${DRAGOON_ENGINE_VERSION}\""
+        SKIP_UNITY_BUILD_INCLUSION ON
+        SKIP_PRECOMPILE_HEADERS ON)
 else()
     add_executable(WiiCompiled ${MKW_PRODUCT_ENTRY_SOURCES})
 endif()

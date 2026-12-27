@@ -27,9 +27,30 @@
 #include <windows.h>
 #endif
 
-#ifdef __APPLE__
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 namespace aurora::window {
-void mac_background_app() noexcept;  // window_mac.mm
+void mac_background_app() noexcept;  // window_mac.mm, not built for iOS (no AppKit there)
+}
+#endif
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#include <dispatch/dispatch.h>
+#include <pthread.h>
+
+namespace {
+// Set by the embedded-iOS launcher (runtime/src/ios/dragoon_engine.cpp) before starting the engine, so create_window below hands SDL the launcher's
+// own UIWindowScene instead of SDL defaulting to "the active window scene"
+// (SDL_PROP_WINDOW_CREATE_WINDOWSCENE_POINTER's documented default - fine for the standalone
+// WiiCompiled.app, where the engine's own UIApplication only ever has the one scene it created
+// itself, but the embedded case needs to be explicit about which scene is the launcher's).
+void* g_iosHostWindowScene = nullptr;
+}  // namespace
+
+extern "C" __attribute__((visibility("default"))) void Aurora_SetIOSHostWindowScene(void* window_scene) {
+  g_iosHostWindowScene = window_scene;
 }
 #endif
 
@@ -243,7 +264,19 @@ bool SDLCALL lifecycle_event_watch(void*, SDL_Event* event) {
   case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
     g_nativeResizePending.store(true, std::memory_order_release);
     break;
-#if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_APPLE)
+#if defined(SDL_PLATFORM_IOS)
+  // UIKit's SDL sends MINIMIZED when the app only goes inactive (Control Center, Notification Center, a banner),
+  // where an app may keep running and drawing: a netplay match must not stop there. Only a real background
+  // (no GPU work allowed) stops the frames.
+  case SDL_EVENT_DID_ENTER_BACKGROUND:
+    g_backgrounded.store(true, std::memory_order_relaxed);
+    break;
+  case SDL_EVENT_WILL_ENTER_FOREGROUND:
+  case SDL_EVENT_DID_ENTER_FOREGROUND:
+  case SDL_EVENT_WINDOW_RESTORED:
+    g_backgrounded.store(false, std::memory_order_relaxed);
+    break;
+#elif defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_APPLE)
   case SDL_EVENT_WINDOW_MINIMIZED:
     g_backgrounded.store(true, std::memory_order_relaxed);
     break;
@@ -455,6 +488,12 @@ bool create_window(AuroraBackend backend) {
       SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, SDL_GetError());
   TRY(SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, flags), "Failed to set {}: {}",
       SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, SDL_GetError());
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+  if (g_iosHostWindowScene != nullptr) {
+    TRY(SDL_SetPointerProperty(props, SDL_PROP_WINDOW_CREATE_WINDOWSCENE_POINTER, g_iosHostWindowScene),
+        "Failed to set {}: {}", SDL_PROP_WINDOW_CREATE_WINDOWSCENE_POINTER, SDL_GetError());
+  }
+#endif
   g_window = SDL_CreateWindowWithProperties(props);
   if (g_window == nullptr) {
     Log.error("Failed to create window: {}", SDL_GetError());
@@ -549,7 +588,7 @@ bool initialize() {
   }
 #endif
   TRY(SDL_InitSubSystem(SDL_INIT_EVENTS | SDL_INIT_VIDEO), "Error initializing SDL: {}", SDL_GetError());
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
   if (hidden_mode()) {
     mac_background_app();
   }
@@ -779,6 +818,20 @@ SDL_DisplayID display_for_window_rect() {
 } // namespace
 
 void set_display_mode(AuroraDisplayMode mode) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+  // SDL's window/fullscreen-mode calls below touch UIKit (UIWindow/UIView) directly, which iOS requires happen on
+  // the main thread - true in both builds that reach here: the standalone WiiCompiled.app (where this already runs
+  // on the main thread, since SDL itself owns UIApplicationMain there) and the embedded build (where
+  // dragoon_engine.cpp runs the whole engine, this included, on its own detached background thread, including
+  // calls from HandleEvents' F11 toggle at runtime, not just startup). Hop to the main thread only when not
+  // already on it - dispatch_sync onto the thread already running deadlocks.
+  if (!pthread_main_np()) {
+    dispatch_sync_f(dispatch_get_main_queue(), &mode, [](void* raw_mode) {
+      set_display_mode(*static_cast<AuroraDisplayMode*>(raw_mode));
+    });
+    return;
+  }
+#endif
   if (g_window == nullptr) {
     return;
   }

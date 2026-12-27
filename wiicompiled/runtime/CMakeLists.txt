@@ -32,6 +32,13 @@ endif()
 
 if(WIN32 AND MINGW AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
     set(MKW_PLATFORM_WINDOWS TRUE)
+elseif(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    # Cross-built with -DCMAKE_SYSTEM_NAME=iOS (tools/ios/build-dragoon-engine.sh): arm64 devices only, always with
+    # Dragoon's interpreter.
+    if(NOT MKW_TARGET_ARM64)
+        message(FATAL_ERROR "iOS builds are arm64 only (-DCMAKE_OSX_ARCHITECTURES=arm64)")
+    endif()
+    set(MKW_PLATFORM_IOS TRUE)
 elseif(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|arm64|ARM64)$")
     set(MKW_PLATFORM_MACOS TRUE)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
@@ -185,8 +192,19 @@ if(MKW_DRAGOON)
     find_program(CARGO_EXECUTABLE cargo REQUIRED)
     set(DRAGOON_TARGET "${CMAKE_BINARY_DIR}/dragoon")
     set(DRAGOON_LIBRARY "${DRAGOON_TARGET}/release/libdragoon_capi.a")
+    set(DRAGOON_CARGO ${CARGO_EXECUTABLE})
+    set(DRAGOON_CARGO_TARGET "")
+    if(MKW_PLATFORM_IOS)
+        # DRAGOON_DIR needs tools/ios/dragoon-ios.patch.
+        execute_process(COMMAND xcrun --sdk iphoneos --show-sdk-path OUTPUT_VARIABLE MKW_IOS_SDK
+            OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+        set(DRAGOON_LIBRARY "${DRAGOON_TARGET}/aarch64-apple-ios/release/libdragoon_capi.a")
+        set(DRAGOON_CARGO ${CMAKE_COMMAND} -E env "SDKROOT=${MKW_IOS_SDK}" "DRAGOON_CC=${CMAKE_C_COMPILER}"
+            "IPHONEOS_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}" ${CARGO_EXECUTABLE})
+        set(DRAGOON_CARGO_TARGET --target aarch64-apple-ios)
+    endif()
     add_custom_target(dragoon_build
-        COMMAND ${CARGO_EXECUTABLE} build --quiet --release --package dragoon-capi --target-dir ${DRAGOON_TARGET}
+        COMMAND ${DRAGOON_CARGO} build --quiet --release --package dragoon-capi ${DRAGOON_CARGO_TARGET} --target-dir ${DRAGOON_TARGET}
         WORKING_DIRECTORY ${DRAGOON_DIR}
         BYPRODUCTS ${DRAGOON_LIBRARY}
         COMMENT "Building Dragoon (dragoon-capi)")
@@ -412,7 +430,7 @@ else()
         set(DAWN_ENABLE_VULKAN ON CACHE BOOL "" FORCE)
         set(DAWN_ENABLE_METAL OFF CACHE BOOL "" FORCE)
         set(TINT_BUILD_HLSL_WRITER ON CACHE BOOL "" FORCE)
-    elseif(MKW_PLATFORM_MACOS)
+    elseif(MKW_PLATFORM_MACOS OR MKW_PLATFORM_IOS)
         set(DAWN_ENABLE_D3D12 OFF CACHE BOOL "" FORCE)
         set(DAWN_ENABLE_VULKAN OFF CACHE BOOL "" FORCE)
         set(DAWN_ENABLE_METAL ON CACHE BOOL "" FORCE)
@@ -1080,7 +1098,11 @@ if(UNIX)
 
     # The lean window's OS calls (src/lean_window.cpp) with MEM1's mirror layout; the second variant takes the shared memory
     # object (or temporary file) macOS uses instead of memfd.
-    foreach(target IN ITEMS mkw_lean_window_tests mkw_lean_window_file_tests)
+    set(MKW_LEAN_WINDOW_TESTS mkw_lean_window_tests mkw_lean_window_file_tests)
+    if(APPLE)
+        list(APPEND MKW_LEAN_WINDOW_TESTS mkw_lean_window_remap_tests)  # iOS's way
+    endif()
+    foreach(target IN LISTS MKW_LEAN_WINDOW_TESTS)
         add_executable(${target} "${CMAKE_CURRENT_LIST_DIR}/tests/lean_window_tests.cpp")
         target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_LIST_DIR}/include")
         target_compile_features(${target} PRIVATE cxx_std_20)
@@ -1088,6 +1110,9 @@ if(UNIX)
         set_tests_properties(${target} PROPERTIES TIMEOUT 30)
     endforeach()
     target_compile_definitions(mkw_lean_window_file_tests PRIVATE MKW_LEAN_WINDOW_NO_MEMFD=1)
+    if(APPLE)
+        target_compile_definitions(mkw_lean_window_remap_tests PRIVATE MKW_LEAN_WINDOW_VM_REMAP=1)
+    endif()
 
 endif()
 if(WIN32)
