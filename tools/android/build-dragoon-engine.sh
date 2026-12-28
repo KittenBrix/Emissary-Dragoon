@@ -2,10 +2,11 @@
 # Builds the engine for Android (arm64-v8a, API 30: memfd_create) and packs it for the launcher, on a Mac or Linux with the
 # NDK, CMake, Ninja, Python 3, Rust and its aarch64-linux-android target. No game data goes in, and nothing is translated.
 #   ANDROID_NDK        the NDK's folder
-#   DRAGOON_DIR        a Dragoon checkout at 3004f02 with tools/ios/dragoon-ios.patch applied, or its branch mobile-interp
+#   DRAGOON_DIR        a Dragoon checkout at dragoon.lock's commit
 #   VERSION            the engine's version (default: 0.0.0-android)
 #   APP_VERSION        the launcher version of the online core, which the launcher compares before online play
-#   BRAWL_ONLINE_ROOT  Brawl Online's core with tools/android/brawl-online-core-android.patch; without it: no online play
+#   BRAWL_ONLINE_ROOT  Brawl Online's core, of KittenBrix/brawlonline.net or with tools/android/brawl-online-core-android.patch;
+#                      without it: no online play
 #   BUILD              the build folder (default: build-android)
 #   DEPS               a folder with the third-party sources as <name>-src (as in a build's _deps): nothing is downloaded
 #   JOBS               how many compilers at once (default: Ninja's choice)
@@ -15,7 +16,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 build=${BUILD:-$root/build-android}
-: "${ANDROID_NDK:?the NDK folder}" "${DRAGOON_DIR:?a Dragoon checkout with tools/ios/dragoon-ios.patch applied}"
+: "${ANDROID_NDK:?the NDK folder}" "${DRAGOON_DIR:?a Dragoon checkout at the commit in dragoon.lock}"
 : "${APP_VERSION:?the launcher version, such as 0.2.77}"
 version=${VERSION:-0.0.0-android}
 

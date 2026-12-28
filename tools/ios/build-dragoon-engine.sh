@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds the engine for iOS devices (arm64) as one object an app links, on a Mac with Xcode, CMake, Ninja, Rust and its
 # aarch64-apple-ios target. No game data goes in.
-#   DRAGOON_DIR  a Dragoon checkout at 3004f02 with tools/ios/dragoon-ios.patch applied
+#   DRAGOON_DIR  a Dragoon checkout at dragoon.lock's commit (or 3004f02 with tools/ios/dragoon-ios.patch applied)
 #   BUILD        the build folder (default: build-ios)
 #   VERSION      the engine's version (default: 0.0.0-ios)
 # The result is $BUILD/engine: libppo_engine_dragoon.a, whose only exported symbols are ppo_engine_dragoon and
