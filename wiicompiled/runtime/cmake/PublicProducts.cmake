@@ -280,6 +280,15 @@ function(mkw_configure_product target)
     endif()
     if(NOT MKW_DRAGOON)
         find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    endif()
+    get_target_property(mkw_gate_target_type ${target} TYPE)
+    if(NOT MKW_DRAGOON AND NOT mkw_gate_target_type STREQUAL "STATIC_LIBRARY")
+        # expansion_gate.py's objdump pass wants a single linked Mach-O/ELF image with a flat address space -
+        # meaningless (and fails outright: "start address should be less than stop address") against an unlinked
+        # .a archive of separate object files, which is all `target` is in MKW_IOS_EMBEDDED's STATIC WiiCompiled
+        # (discovered 2026-12-11 trying exactly that). The real check for that case belongs on the final linked
+        # binary this gets linked into (the iOS launcher app) - not yet wired up anywhere, since that linking
+        # doesn't exist yet either.
         add_custom_command(TARGET ${target} POST_BUILD
             COMMAND "${Python3_EXECUTABLE}" "${MKW_RUNTIME_SOURCE_DIR}/cmake/expansion_gate.py" "$<TARGET_FILE:${target}>"
                     "${MKW_RUNTIME_SOURCE_DIR}/../generated/base_translation_output.json" "${mkw_gate_objdump}"
@@ -320,7 +329,10 @@ function(mkw_configure_product target)
         target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/dragoon-config")
     endif()
     target_compile_definitions(${target} PRIVATE
-        $<$<NOT:$<BOOL:${MKW_PLATFORM_IOS}>>:SDL_MAIN_HANDLED> _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION TARGET_PC)
+        _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION TARGET_PC)
+    if(NOT MKW_PLATFORM_IOS)
+        target_compile_definitions(${target} PRIVATE SDL_MAIN_HANDLED)
+    endif()
     target_compile_features(${target} PRIVATE cxx_std_20)
     mkw_apply_common_compile_options(${target})
     # The dispatch-table and registration shards compile inside the product target itself and
@@ -345,9 +357,13 @@ function(mkw_configure_product target)
             "-framework CoreVideo" "-framework CoreGraphics")  # src/display_timing_macos.cpp
         target_link_options(${target} PRIVATE
             "LINKER:-U,_OBJC_CLASS_$_MTLLogStateDescriptor")
+    endif()
+    if(MKW_PLATFORM_MACOS OR MKW_PLATFORM_IOS)
         # Weak references to what a build may leave out (ELF makes them null by itself; ld64 wants
         # each named): the linker script's symbol, the PGO runtime, and EABI translations that only
-        # a MKW_EABI_REGS (vanilla) translation has.
+        # a MKW_EABI_REGS (vanilla) translation has. iOS shares the same translated generated/ output
+        # as macOS (the translator does not know or care which native platform will link it), so it
+        # needs the same allowance.
         foreach(weak_symbol IN ITEMS __executable_start __llvm_profile_write_file
                 func_8002E44C_eabi func_8002EB88_eabi func_801A81D4_eabi func_801D7AE4_eabi
                 func_80282CD4_eabi func_80283524_eabi func_80285A6C_eabi func_803F6150_eabi)
@@ -364,7 +380,7 @@ function(mkw_configure_product target)
             dbghelp user32 winmm ws2_32 iphlpapi secur32 crypt32 windowsapp winhttp)
 
         set_target_properties(${target} PROPERTIES WIN32_EXECUTABLE TRUE)
-    elseif(MKW_PLATFORM_LINUX OR MKW_PLATFORM_MACOS_X86_64)
+    elseif(MKW_PLATFORM_LINUX OR MKW_PLATFORM_MACOS_X86_64 OR MKW_PLATFORM_IOS_X86_64)
         target_link_libraries(${target} PRIVATE ${CMAKE_DL_LIBS})
         if(TARGET mkw::libco)
             target_link_libraries(${target} PRIVATE mkw::libco)
@@ -375,6 +391,9 @@ function(mkw_configure_product target)
         # exported SDL_main (runtime/src/main.cpp). 16 KiB pages keep it loadable on Android 15+
         # devices that use them.
         target_link_libraries(${target} PRIVATE android log ${CMAKE_DL_LIBS})
+        if(TARGET mkw::libco)  # x86_64 (the emulator)
+            target_link_libraries(${target} PRIVATE mkw::libco)
+        endif()
         target_link_options(${target} PRIVATE "LINKER:-z,max-page-size=16384" "LINKER:--no-undefined")
         set_target_properties(${target} PROPERTIES OUTPUT_NAME main)
     elseif(MKW_PLATFORM_SWITCH)
@@ -471,24 +490,29 @@ if(MKW_DRAGOON)
 else()
     set(MKW_PRODUCT_ENTRY_SOURCES ${MKW_BASE_REGISTRATION_SOURCES})
 endif()
-# MKW_IOS_EMBEDDED (iOS): the engine as a static library an app links, started through ppo_engine_dragoon
-# (src/ios/dragoon_engine.cpp) and not by a main() of its own: the app has UIApplicationMain already.
-option(MKW_IOS_EMBEDDED "iOS: build the engine as a static library for an app" OFF)
+# MKW_IOS_EMBEDDED (iOS): the engine as a static library the launcher's app links, instead of a standalone main()/SDL_main:
+# UIApplicationMain (which SDL's own iOS main() chain calls) can only run once per process, and the app calls it already.
+# STATIC, not SHARED: no JNI-style dynamic loading reason to need a dylib here, and it sidesteps the @rpath/codesigning
+# work a dylib needs. Started through EmissaryBridge_Start (src/ios/EmissaryBridge.cpp), or with MKW_DRAGOON through
+# ppo_engine_dragoon (src/ios/dragoon_engine.cpp).
+option(MKW_IOS_EMBEDDED "Build the engine as a static library for in-process embedding in the iOS launcher app, instead of a standalone executable" OFF)
 if(MKW_PLATFORM_ANDROID OR (MKW_PLATFORM_WINDOWS AND MKW_ENGINE_MODULE))
     add_library(WiiCompiled SHARED ${MKW_PRODUCT_ENTRY_SOURCES})
-elseif(MKW_PLATFORM_IOS AND MKW_IOS_EMBEDDED)
+elseif(MKW_IOS_EMBEDDED)
     add_library(WiiCompiled STATIC ${MKW_PRODUCT_ENTRY_SOURCES})
-    set(DRAGOON_ENGINE_VERSION "" CACHE STRING "The engine's version, as the launcher's manifest has it; empty for a dev build")
-    target_compile_definitions(mkw_runtime_common PRIVATE MKW_IOS_EMBEDDED=1)
-    # Weak references to translations Dragoon never has. Names of their own: another engine in the same app (Emissary)
-    # may define the plain ones, and a static link would then call its code from here.
-    foreach(entry IN ITEMS 8002E44C 8002EB88 801A81D4 801D7AE4 80282CD4 80283524 80285A6C 803F6150)
-        target_compile_definitions(mkw_runtime_common PRIVATE "func_${entry}_eabi=dragoon_func_${entry}_eabi")
-    endforeach()
-    set_source_files_properties("${MKW_RUNTIME_SOURCE_DIR}/src/ios/dragoon_engine.cpp" PROPERTIES
-        COMPILE_DEFINITIONS "DRAGOON_ENGINE_VERSION=\"${DRAGOON_ENGINE_VERSION}\""
-        SKIP_UNITY_BUILD_INCLUSION ON
-        SKIP_PRECOMPILE_HEADERS ON)
+    target_compile_definitions(mkw_runtime_common PRIVATE MKW_IOS_EMBEDDED=1)  # main.cpp: no main() of its own
+    if(MKW_DRAGOON)
+        set(DRAGOON_ENGINE_VERSION "" CACHE STRING "The engine's version, as the launcher's manifest has it; empty for a dev build")
+        # Weak references to translations Dragoon never has. Names of their own: another engine in the same app (Emissary)
+        # may define the plain ones, and a static link would then call its code from here.
+        foreach(entry IN ITEMS 8002E44C 8002EB88 801A81D4 801D7AE4 80282CD4 80283524 80285A6C 803F6150)
+            target_compile_definitions(mkw_runtime_common PRIVATE "func_${entry}_eabi=dragoon_func_${entry}_eabi")
+        endforeach()
+        set_source_files_properties("${MKW_RUNTIME_SOURCE_DIR}/src/ios/dragoon_engine.cpp" PROPERTIES
+            COMPILE_DEFINITIONS "DRAGOON_ENGINE_VERSION=\"${DRAGOON_ENGINE_VERSION}\""
+            SKIP_UNITY_BUILD_INCLUSION ON
+            SKIP_PRECOMPILE_HEADERS ON)
+    endif()
 else()
     add_executable(WiiCompiled ${MKW_PRODUCT_ENTRY_SOURCES})
 endif()

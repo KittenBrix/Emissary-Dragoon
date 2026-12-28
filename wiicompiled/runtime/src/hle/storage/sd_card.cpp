@@ -575,6 +575,15 @@ void SyncBack(const fs::path& relative, const Manifest& built, int& copied) {
     f_closedir(&dir);
 }
 
+// BRAWL_SD_IMAGE: the card's image named by whoever starts the program, in place of UserData/sd.raw. The Android app
+// plays a mod of Project+ on its own card (files/games/<id>/sd.raw) where the desktop launcher hard-links that card as
+// UserData/sd.raw: Android's shared storage takes no links, and a copy is 700 MB to 2 GB. Empty when not set.
+fs::path NamedImage() {
+    const char* named = std::getenv("BRAWL_SD_IMAGE");
+    if (!named || !*named) return {};
+    return FromUtf8(named);
+}
+
 // The skins the launcher has for the card at `card` (its path in BRAWL_SD_CARD_LIST), whose image is `image`. Only with
 // volatile writes: the game would write the overlay's file tables on the card otherwise.
 std::shared_ptr<const SdOverlay::Overlay> OverlayFor(const std::string& card, const std::string& image) {
@@ -604,7 +613,13 @@ bool OpenLocked() {
     }
     const fs::path userData = RuntimeConfigFile::ApplicationDataDirectory();
     std::error_code ec;
-    if (fs::is_directory(userData / "SD", ec)) {
+    if (const fs::path named = NamedImage(); !named.empty()) {
+        if (!fs::is_regular_file(named, ec)) {
+            RT_LOGF(RT_TAG_NAND, "[sd] BRAWL_SD_IMAGE '%s' is not a file: no SD card\n", Utf8(named).c_str());
+            return false;
+        }
+        g_imagePath = named;
+    } else if (fs::is_directory(userData / "SD", ec)) {
         if (g_volatileWrites) throw std::runtime_error("Volatile SD writes require an existing sd.raw image, not an SD folder");
         g_folder = userData / "SD";
         g_imagePath = userData / "Cache" / "sd_card.raw";
@@ -808,13 +823,14 @@ std::string OverlayStamp(const std::string& card) {
 std::string PlainImagePath() {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_tried) return g_image && g_folder.empty() ? Utf8(g_imagePath) : std::string();
-    const fs::path userData = RuntimeConfigFile::ApplicationDataDirectory();
     std::error_code ec;
+    if (const fs::path named = NamedImage(); !named.empty()) return fs::is_regular_file(named, ec) ? Utf8(named) : std::string();
+    const fs::path userData = RuntimeConfigFile::ApplicationDataDirectory();
     if (fs::is_directory(userData / "SD", ec) || !fs::exists(userData / "sd.raw", ec)) return {};
     return Utf8(userData / "sd.raw");
 }
 
-void Shutdown() {
+static void ShutdownImpl() {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_image) return;
     std::fclose(g_image);
@@ -838,6 +854,17 @@ void Shutdown() {
     // The folder now matches the card, so the next start reuses this image instead of rebuilding it.
     WriteManifest(ScanFolder(g_folder));
     if (copied) RT_LOGF(RT_TAG_NAND, "[sd] copied %d file(s) the game wrote back to '%s'\n", copied, Utf8(g_folder).c_str());
+}
+
+// What the game wrote is back in the folder; the card is closed and a later start (the iOS app's next session in this
+// process) opens it again, as a first one does.
+void Shutdown() {
+    ShutdownImpl();
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_tried = false;
+    g_size = 0;
+    g_folder.clear();
+    g_extents.clear();
 }
 
 } // namespace SdCard

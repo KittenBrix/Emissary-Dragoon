@@ -32,13 +32,17 @@ endif()
 
 if(WIN32 AND MINGW AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
     set(MKW_PLATFORM_WINDOWS TRUE)
-elseif(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "iOS")
-    # Cross-built with -DCMAKE_SYSTEM_NAME=iOS (tools/ios/build-dragoon-engine.sh): arm64 devices only, always with
-    # Dragoon's interpreter.
-    if(NOT MKW_TARGET_ARM64)
-        message(FATAL_ERROR "iOS builds are arm64 only (-DCMAKE_OSX_ARCHITECTURES=arm64)")
-    endif()
+elseif(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "iOS" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|arm64|ARM64)$")
+    # Cross-built with Xcode's iOS SDK (-DCMAKE_SYSTEM_NAME=iOS): this check must come before the macOS one below,
+    # since CMAKE_SYSTEM_PROCESSOR for an iOS build is "arm64" the same as a macOS Apple-silicon build (CMake does
+    # not tell device/Simulator apart by processor; -DCMAKE_OSX_SYSROOT=iphonesimulator does, docs/ios.md). x86_64
+    # is the Simulator on an Intel Mac host (arm64 is both the device and the Simulator on Apple silicon).
     set(MKW_PLATFORM_IOS TRUE)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+        set(MKW_PLATFORM_IOS_X86_64 TRUE)
+    else()
+        set(MKW_PLATFORM_IOS_ARM64 TRUE)
+    endif()
 elseif(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|arm64|ARM64)$")
     set(MKW_PLATFORM_MACOS TRUE)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
@@ -49,16 +53,17 @@ elseif(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|arm
 elseif(NINTENDO_SWITCH AND MKW_TARGET_ARM64)
     # Cross-built with cmake/Horizon.cmake. The game is an NRO; see cmake/PublicProducts.cmake.
     set(MKW_PLATFORM_SWITCH TRUE)
-elseif(ANDROID AND CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+elseif(ANDROID AND CMAKE_ANDROID_ARCH_ABI MATCHES "^(arm64-v8a|x86_64)$")
     # Cross-built with the NDK. The game is a shared library (libmain.so) that SDL's Android
-    # activity loads; see cmake/PublicProducts.cmake.
+    # activity loads; see cmake/PublicProducts.cmake. x86_64 is for the emulator (and x86 Chromebooks),
+    # which otherwise run arm64-v8a through ARM translation; it wants MKW_HOST_ISA=v2 (emulators hide AVX).
     set(MKW_PLATFORM_ANDROID TRUE)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|aarch64|arm64|ARM64)$")
     set(MKW_PLATFORM_LINUX TRUE)
 else()
     message(FATAL_ERROR
         "WiiCompiled supports 64-bit LLVM-MinGW Clang on Windows, native Linux x86_64/aarch64, "
-        "Apple Clang on macOS x86_64/arm64, or the NDK for Android arm64-v8a")
+        "Apple Clang on macOS x86_64/arm64 or iOS arm64/x86_64 (Simulator), or the NDK for Android arm64-v8a/x86_64")
 endif()
 
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
@@ -277,7 +282,12 @@ set_target_properties(mkw_fatfs PROPERTIES UNITY_BUILD OFF)
 # Vendored from upstream (higan-emu/libco @ e18e09d, 2019-10-16, ISC license; valgrind.h is
 # separately BSD-style licensed, see third_party/libco/LICENSE). Windows keeps native Fibers;
 # AArch64 uses the shared assembly backend, avoiding executable data mappings.
-if((MKW_PLATFORM_LINUX AND NOT MKW_TARGET_ARM64) OR MKW_PLATFORM_MACOS_X86_64)
+# Android x86_64 (the emulator) takes the same libco path as Linux x86_64; so does the iOS Simulator on an Intel Mac
+# (MKW_PLATFORM_IOS_X86_64) - it runs as a regular macOS process, same as MKW_PLATFORM_MACOS_X86_64 here. Real
+# devices and the Simulator on Apple silicon are arm64 (MKW_PLATFORM_IOS_ARM64) and take the AArch64 path below;
+# docs/ios.md still flags that path's stacks as unchecked against iOS's W^X enforcement on a real device.
+if((MKW_PLATFORM_LINUX AND NOT MKW_TARGET_ARM64) OR MKW_PLATFORM_MACOS_X86_64 OR MKW_PLATFORM_IOS_X86_64 OR
+   (MKW_PLATFORM_ANDROID AND NOT MKW_TARGET_ARM64))
     add_library(mkw_libco STATIC third_party/libco/libco.c)
     add_library(mkw::libco ALIAS mkw_libco)
     target_include_directories(mkw_libco PUBLIC third_party/libco)
@@ -431,6 +441,8 @@ else()
         set(DAWN_ENABLE_METAL OFF CACHE BOOL "" FORCE)
         set(TINT_BUILD_HLSL_WRITER ON CACHE BOOL "" FORCE)
     elseif(MKW_PLATFORM_MACOS OR MKW_PLATFORM_IOS)
+        # iOS allows neither Vulkan nor D3D12 (no JIT either, but that is the translator's problem, not Dawn's);
+        # Metal is the only GPU backend available, same as macOS (docs/ios.md: "aurora already draws through Metal").
         set(DAWN_ENABLE_D3D12 OFF CACHE BOOL "" FORCE)
         set(DAWN_ENABLE_VULKAN OFF CACHE BOOL "" FORCE)
         set(DAWN_ENABLE_METAL ON CACHE BOOL "" FORCE)
@@ -644,6 +656,9 @@ if(MKW_BUILD_PSQ_TESTS)
             "${CMAKE_CURRENT_LIST_DIR}/include")
         target_compile_features(${psq_target} PRIVATE cxx_std_17)
         target_compile_definitions(${psq_target} PRIVATE MKW_LEAN_MEMORY=${psq_lean})
+        # A lean-memory build (the default) also defines MKW_LEAN_MEMORY=1 for the whole directory, after this one on
+        # the command line, so the non-lean variants were built lean. The options come after every definition.
+        target_compile_options(${psq_target} PRIVATE -UMKW_LEAN_MEMORY -DMKW_LEAN_MEMORY=${psq_lean})
         target_compile_options(${psq_target} PRIVATE
             "$<$<CONFIG:Release>:-O2>" ${MKW_TRANSLATED_PPC_FP_OPTIONS} -fno-slp-vectorize)
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
@@ -882,6 +897,17 @@ if(MKW_BUILD_INTERPRETER_TESTS)
         add_executable(mkw_jit_core_tests tests/jit_core_tests.cpp)
         mkw_configure_interpreter_test(mkw_jit_core_tests)
         add_test(NAME mkw_jit_core_tests COMMAND mkw_jit_core_tests)
+    endif()
+
+    # A second game in one process (the iOS app): the network HLE's store and the guest thread's guards start over.
+    if(NOT WIN32)
+        add_executable(mkw_new_session_tests tests/new_session_tests.cpp
+            src/hle/net/network_core.cpp src/hle/net/network_socket.cpp)
+        mkw_configure_interpreter_test(mkw_new_session_tests)
+        target_include_directories(mkw_new_session_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src")
+        target_link_libraries(mkw_new_session_tests PRIVATE Threads::Threads mkw::toml11)
+        add_test(NAME mkw_new_session_tests COMMAND mkw_new_session_tests)
+        set_tests_properties(mkw_new_session_tests PROPERTIES TIMEOUT 60)
     endif()
 
     # The memory map (include/guest_memory_map.h, Memory::Init) against Dolphin's decode, page by page, and MEM1's

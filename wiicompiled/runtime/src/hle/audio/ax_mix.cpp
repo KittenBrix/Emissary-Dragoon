@@ -1,4 +1,8 @@
+#include <aurora/aurora.h>
 #include "brawl_dirty_memory.h"
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 #include "ax_dsp.h"
 #include "guest_thread_guard.h"
 
@@ -1405,7 +1409,11 @@ private:
     }
 
     void MixWorkerMain() {
+#if defined(__linux__)
+        pthread_setname_np(pthread_self(), "ax-mix");  // per-thread CPU in top / schedstat (Android: all else is "SDLThread")
+#endif
         t_onMixWorker = true;
+        aurora_raise_thread_priority("audio mix");
         for (;;) {
             {
                 std::unique_lock<std::mutex> lock(m_mixMutex);

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
+#include <memory>
 #include <chrono>
 #include <thread>
 
@@ -88,17 +89,19 @@ inline void StopBrawlOnlineForWindowClose() noexcept {
     if (!BrawlOnlineCore::Enabled()) {
         return;
     }
-    static std::atomic<bool> done{false};
+    // This close's own: the iOS app runs one game after another in its process, and a flag kept from the first close
+    // had every later one go on before its core had stopped.
+    const auto done = std::make_shared<std::atomic<bool>>(false);
     std::fputs("[brawl-online] the window closes: the core stops first\n", stderr);
-    std::thread([] {
+    std::thread([done] {
         BrawlOnlineCore::Shutdown();
-        done = true;
+        *done = true;
     }).detach();
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
-    while (!done && std::chrono::steady_clock::now() < until) {
+    while (!*done && std::chrono::steady_clock::now() < until) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    if (!done) {
+    if (!*done) {
         std::fputs("[brawl-online] the core's stop took over 4 s: closing anyway\n", stderr);
     }
 }
@@ -113,11 +116,11 @@ constexpr int kExitGraphicsDeviceLost = 0x4c;
 constexpr int kExitNoGraphicsApi = 0x4d;
 
 #if defined(MKW_IOS_EMBEDDED)
-extern "C" [[noreturn]] void DragoonEngine_EndSession(int exitCode);  // src/ios/dragoon_engine.cpp
+extern "C" [[noreturn]] void EmissaryBridge_EndSession(int exitCode);
 #endif
 
 // What a run's end leaves done, however it ended: the core stopped, the controllers let go, the SD card's writes
-// back in UserData/SD. Also the iOS app's session that ended by itself (dragoon_engine.cpp), where no atexit runs.
+// back in UserData/SD. Also the iOS app's session that ended by itself (EmissaryBridge.cpp), where no atexit runs.
 inline void FinishRunForClose() noexcept {
     // Closed before the first picture (by the player, or the launcher's Stop) is not a Vulkan start that crashed:
     // the mark goes, or the next start pins Automatic to Direct3D 12 (bug reports #791/#793).
@@ -141,8 +144,8 @@ inline void FinishRunForClose() noexcept {
     ::TerminateProcess(::GetCurrentProcess(), static_cast<UINT>(exitCode));
     std::_Exit(exitCode);
 #elif defined(MKW_IOS_EMBEDDED)
-    // The engine shares the launcher's process: ending it would close the app. The host takes over.
-    DragoonEngine_EndSession(exitCode);
+    // The engine shares the launcher's process: ending it would close the app. The host takes over (EmissaryBridge.cpp).
+    EmissaryBridge_EndSession(exitCode);
 #else
     std::_Exit(exitCode);
 #endif

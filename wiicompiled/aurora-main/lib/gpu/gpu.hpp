@@ -216,6 +216,9 @@ const char* adapter_name() noexcept;
 bool adapter_integrated() noexcept;
 const char* backend_name() noexcept;
 
+// Android on Adreno: AURORA_VULKAN_DRIVER=<dir>/<driver>.so loads that Vulkan driver (Mesa Turnip) through
+// libadrenotools in place of the system one. Call before the window is made (SDL loads Vulkan then).
+void load_custom_vulkan_driver() noexcept;
 bool initialize(AuroraBackend backend);
 // Vulkan: writes the pipeline cache's data to UserData/Cache/vulkan_pipeline_cache.bin when it grew since the last
 // save (gpu.cpp, "the Vulkan pipeline cache file"). Any thread but while the device is made or let go; false: nothing

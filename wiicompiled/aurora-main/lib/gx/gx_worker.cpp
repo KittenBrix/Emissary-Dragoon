@@ -5,6 +5,7 @@
 #include "gx.hpp"
 #include "../gfx/common.hpp"
 #include "../internal.hpp"
+#include "aurora/aurora.h"
 
 #include <array>
 #include <atomic>
@@ -30,6 +31,10 @@ void process_display_list_bytes(const uint8_t* data, uint32_t nbytes, bool bigEn
 // GXDispList.cpp: GXCallDisplayListCompiled's decode of a list's copied bytes (key: the list's own address).
 void process_compiled_display_list_bytes(const uint8_t* data, uint32_t nbytes, const uint8_t* key, uint64_t digest);
 } // namespace aurora::gx::fifo
+
+namespace aurora {
+void note_worker_tid(int slot) noexcept;  // aurora.cpp: this thread's kernel id for Android's performance hints
+} // namespace aurora
 
 namespace aurora::gx::worker {
 struct Batch;
@@ -419,6 +424,8 @@ void thread_main() {
 #if defined(__linux__)
   pthread_setname_np(pthread_self(), "aurora-gx");
 #endif
+  aurora::note_worker_tid(0);
+  aurora_raise_thread_priority("GX");
   for (;;) {
     const uint64_t tail = g_gx.ringTail.load(std::memory_order_relaxed);
     if (tail == g_producer.ringHead.load(std::memory_order_acquire)) {
@@ -534,6 +541,7 @@ void start() {
   const char* env = std::getenv("AURORA_GX_THREAD");
   if (env != nullptr && std::strcmp(env, "0") == 0)
     return;
+  g_stop.store(false, std::memory_order_seq_cst);  // a later session in the same process
   g_thread = std::thread(thread_main);
   g_enabled = true;
   std::fprintf(stderr, "[aurora] [gxthread] GX decoding runs on its own thread\n");

@@ -5,7 +5,7 @@
 # found the size big enough, mapped the null buffer and memcpy'd into address 0: aurora's render thread crashed
 # (seen in Brawl Online's room tests, 0xc0000005 in ucrtbase memcpy under ImGui_ImplSDLGPU3_UpdateTexture).
 # The size goes with the buffer now, and an upload whose buffer cannot be mapped waits for the next frame.
-# A build folder kept from before a change here (CI caches
+# Also run at every configure (extern/CMakeLists.txt): a build folder kept from before a change here (CI caches
 # one) has imgui's source already fetched and patched, and FetchContent does not patch it again. So each change
 # is made only where it is not made yet.
 set(file backends/imgui_impl_sdlgpu3.cpp)

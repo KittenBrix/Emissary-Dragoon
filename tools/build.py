@@ -21,6 +21,8 @@ SDK_HASHES = {
     'win-x64': 'f0b6f15bf6f1a0507205c0cb102ab99e1dee875c4682c8ed94665be1d580186a06b21455e83b3a01a0ff7f4cd887b67420f2e2fe09ed985534a4cea488ae1af9',
     'win-arm64': '2a75864daac54fe8360498d0a7260e3f8d851c3d811d864d7229f00ae51eac9e534998b7c3d221fc423319b9c8147dd43fa80690c969e43b2045cc2f1f93e537',
     'osx-arm64': 'd42156be70b489236479a415536013a89a9fd6eaca57d5716a7017612fcc65bdb459068973d7cffd6fe710f2799af8bee95b2046ba032762d47df176f5c4a7d6',
+    # Intel Macs: the native build (and the iOS Simulator on one) still need the host .NET SDK for the translator.
+    'osx-x64': '3b27552358905f1bde600dd0315a23051ef1cbd055a50eb64c675ee25a04e658c2ed735177125436c5bec38dfcd958fee338299611348299cd34a9bea8b8011f',
 }
 DECOMP = '70744045f8ceba62d5a77c052c8f7bcb76fc21d1'
 
@@ -87,6 +89,9 @@ def main():
                         help='path to the Dragoon repository (default: ../dragoon)')
     parser.add_argument('--static-recomp', action='store_true',
                         help='use the legacy static C++ recompiler instead of Dragoon')
+    parser.add_argument('--translate-only', action='store_true',
+                        help='stop after the translation (build/source/wiicompiled/generated): a cross build, such as '
+                             "tools/android/build.ps1's, compiles it itself")
     parser.add_argument('--code-variants', type=Path,
                         help="a mod's code-variant spec (projects/brawl/tools/gen_variant_spec.py): its patched "
                              'functions are translated as it patches them, beside the unmodified translation')
@@ -340,15 +345,20 @@ def build_game(args, game, build):
         run(sys.executable, wc / 'projects/brawl/tools/build_modules.py', game / 'files/module',
             decomp / 'config/RSBE01_02', inputs / 'brawl_modules.rel', wc, inputs / 'main.dol')
         project = 'projects/brawl/recomp.yml'
-        # Rev 2 matches doldecomp's 127 input hashes and the checked-in runtime module
-        # layout. Retain upstream's rev 1 pin; select this additional known executable
-        # only in the staged build configuration. Unknown images still fail validation. Starting from the
-        # checked-in file each time lets a build directory switch between the two revisions.
-        actual = hashlib.sha256((inputs / 'main_translate.dol').read_bytes()).hexdigest()
-        config = (ROOT / 'wiicompiled' / project).read_text()
-        if actual == '27e3afd3e877e64c84cad2de5f0c0b04fe338813aa7aea5d8b19b509b7ab2ac6':
-            config = re.sub(r'(?m)^(    sha256:) [a-f0-9]+$', rf'\1 {actual}', config, count=1)
-        (wc / project).write_text(config)
+        # Revision 2 is revision 1 with one byte changed in main.dol: the operand of its revision check (li r7,2 at
+        # 0x8001BC9C). Translate revision 1's code whichever disc this is: the runtime hands a revision 2 disc
+        # revision 1's disc ID (hle/storage/dvd.cpp), so translated revision 2 code would see a different disc and
+        # stop at "Please insert the Super Smash Bros. Brawl Game Disc.". The result is revision 1's pinned file.
+        translate_dol = inputs / 'main_translate.dol'
+        dol_bytes = bytearray(translate_dol.read_bytes())
+        if hashlib.sha256(dol_bytes).hexdigest() == '27e3afd3e877e64c84cad2de5f0c0b04fe338813aa7aea5d8b19b509b7ab2ac6':
+            revision_operand = 0x11A1F  # file offset of 0x8001BC9F (.text1)
+            if dol_bytes[revision_operand] != 2:
+                raise RuntimeError('main.dol revision 2: the revision check is not where expected')
+            dol_bytes[revision_operand] = 1
+            translate_dol.write_bytes(dol_bytes)
+            print('main.dol is revision 2: translating it as revision 1 (one byte)', flush=True)
+        (wc / project).write_text((ROOT / 'wiicompiled' / project).read_text())
         run(dotnet, translator, 'translate-recursive', '0x8000403C', '--project', project,
             '--outdir', 'generated/functions', '--output-metadata', 'generated/base_translation_output.json',
             '--production-source-bundle', 'generated/base_translation_sources.bin', '--no-function-files',
@@ -360,6 +370,9 @@ def build_game(args, game, build):
             '--native-source-dir', 'runtime/src', '--out', 'generated/build_shards', '--base-shards', '600',
             *(['--code-variants', 'generated/code_variants'] if variants else []), cwd=wc)
         translated_stamp.write_text(translation_key)
+    if args.translate_only:
+        print(f'Translated: {wc / "generated"}', flush=True)
+        return
     compilers = f'{shutil.which("clang")}\n{shutil.which("clang++")}'
     compilers_stamp = build / 'native-compilers.txt'
     if compilers_stamp.exists() and compilers_stamp.read_text() != compilers:

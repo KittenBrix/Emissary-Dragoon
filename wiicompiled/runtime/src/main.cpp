@@ -61,7 +61,9 @@
 #endif
 #if defined(__APPLE__) && TARGET_OS_IPHONE && defined(MKW_IOS_EMBEDDED)
 #include <dispatch/dispatch.h>  // dispatch_sync_f: hops aurora_initialize's SDL video init onto the main thread
+#if MKW_DRAGOON
 #include "ios/engine_log.h"
+#endif
 #endif
 #if defined(__SWITCH__)
 #include <SDL3/SDL_hints.h>
@@ -111,6 +113,11 @@ extern "C" uint8_t* aurora_load_png_rgba(const char* path, uint32_t* width, uint
 #include "fiber_manager.h"
 #include "hle_stubs.h"
 #include "runtime_config.h"
+#include "touch_pad.h"
+#if defined(MKW_IOS_EMBEDDED)
+#include <dispatch/dispatch.h>
+#include <pthread.h>
+#endif
 #include "runtime_log.h"
 #include "recomp_mod_loader.h"
 #if defined(_WIN32)
@@ -528,7 +535,7 @@ void WriteTranscriptQueue(ProcessTranscriptState& state) {
         }
         for (const auto& chunk : batch) {
             WriteTranscriptMirror(chunk.mirrorFd, chunk.data);
-#if defined(MKW_IOS_EMBEDDED)
+#if defined(MKW_IOS_EMBEDDED) && MKW_DRAGOON
             EngineLog::Output(chunk.data.data(), chunk.data.size());
 #endif
             WriteProcessTranscriptChunk(state, chunk.data.data(), chunk.data.size());
@@ -1510,7 +1517,7 @@ static void TerminateHandler() {
 }
 
 // aurora_shutdown, on the thread SDL's video side is: the main thread. In the iOS app the game runs on a thread of
-// its own (src/ios/dragoon_engine.cpp), so its end hands the window back on the main thread.
+// its own (EmissaryBridge_Start; dragoon_engine.cpp), so its end hands the window back on the main thread, as EndSession's does.
 static void ShutdownAuroraOnItsThread() {
 #if defined(MKW_IOS_EMBEDDED)
     if (!pthread_main_np()) {
@@ -1523,6 +1530,8 @@ static void ShutdownAuroraOnItsThread() {
 
 // Runtime entry point: loads the configuration, brings up aurora and runs the game.
 int RuntimeMain(int argc, char** argv) {
+    // The game's own thread (iOS: the session's; Android: SDL's main thread) runs the guest code every frame waits on.
+    aurora_raise_thread_priority("game");
 #if defined(_WIN32)
     // The hang watchdog's dump of a running game (hang_dump_helper.h), when this executable is the engine itself.
     if (const int dumped = HangDumpHelper::Run(argc, argv); dumped >= 0) return dumped;
@@ -1731,6 +1740,19 @@ int RuntimeMain(int argc, char** argv) {
         if (!auroraResourcesPath.empty()) {
             auroraConfig.resourcesPath = auroraResourcesPath.c_str();
         }
+#if defined(__ANDROID__)
+        // GPU driver "turnip": Mesa's Turnip for Adreno, unpacked with the runtime (tools/android/build.ps1), loaded by
+        // aurora through libadrenotools. AURORA_VULKAN_DRIVER (debug.env) still wins.
+        if (runtimeDirectory && RuntimeConfigFile::GpuDriver() == "turnip" && std::getenv("AURORA_VULKAN_DRIVER") == nullptr) {
+            const auto turnip = *runtimeDirectory / "gpu_drivers" / "turnip" / "libvulkan_turnip.so";
+            std::error_code turnipError;
+            if (std::filesystem::exists(turnip, turnipError)) {
+                setenv("AURORA_VULKAN_DRIVER", RuntimeConfigFile::PathToUtf8(turnip).c_str(), 1);
+            } else {
+                std::cerr << "[runtime] video.gpu_driver=turnip, but this build has no Turnip driver" << std::endl;
+            }
+        }
+#endif
         auroraConfig.logCallback = &RuntimeAuroraLogCallback;
         auroraConfig.logLevel = LOG_DEBUG;
         // NSMBW display settings: aspect_mode, else the older widescreen/force_16_9 keys.
@@ -1861,7 +1883,7 @@ int RuntimeMain(int argc, char** argv) {
         AuroraInfo auroraInfo;
 #if defined(__APPLE__) && TARGET_OS_IPHONE && defined(MKW_IOS_EMBEDDED)
         // SDL requires video (and so Metal/UIKit window/surface) initialization to happen on the real main
-        // thread on Apple platforms - but src/ios/dragoon_engine.cpp runs this entire function on a detached
+        // thread on Apple platforms - but EmissaryBridge_Start (dragoon_engine.cpp) runs this entire function on a detached
         // background thread, since the launcher's own UI thread must keep running. Hop onto the main thread
         // synchronously for just this one call (aurora_initialize's SDL_Init lives inside it), then continue
         // the rest of this function - including the blocking game loop RuntimeMain still drives - on the
@@ -2044,8 +2066,33 @@ int RuntimeMain(int argc, char** argv) {
 }
 
 #if defined(__ANDROID__)
+namespace {
+// The app's launch environment (GameActivity.writeLaunchEnv): `NAME=value` lines in the data
+// directory's launch.env, set here unless the variable already has a value. The activity sets
+// them with Os.setenv too, but under a native bridge (an arm64 build on an x86_64 device) the
+// translated library has its own environment that Os.setenv never reaches; a file reaches both.
+// It carries what a desktop launcher passes a recomp: BRAWL_ONLINE_CORE (the User folder of
+// Brawl Online's core) and BRAWL_SD_VOLATILE_WRITES (the online card stays unwritten).
+void ApplyAndroidLaunchEnvironment() {
+    std::ifstream file(RuntimeConfigFile::ApplicationDataDirectory() / "launch.env");
+    std::string line;
+    while (std::getline(file, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto equals = line.find('=');
+        if (line.empty() || line[0] == '#' || equals == std::string::npos || equals == 0) continue;
+        const std::string name = line.substr(0, equals);
+        if (const char* current = std::getenv(name.c_str()); current && *current) continue;
+        setenv(name.c_str(), line.c_str() + equals + 1, 1);
+    }
+}
+}  // namespace
+
 // SDL's Android activity loads libmain.so and runs the game through its exported SDL_main.
 extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** argv) {
+    ApplyAndroidLaunchEnvironment();
+    // The system Back button or gesture belongs to the game: it opens and works the options menu (settings_overlay.cpp,
+    // AC_BACK as Escape) instead of closing the activity.
+    setenv("SDL_ANDROID_TRAP_BACK_BUTTON", "1", 1);  // SDL_HINT_ANDROID_TRAP_BACK_BUTTON: SDL reads a hint from its env var too
     return RuntimeMain(argc, argv);
 }
 #elif defined(MKW_ENGINE_MODULE)
@@ -2053,10 +2100,81 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
 extern "C" __declspec(dllexport) int SDL_main(int argc, char** argv) {
     return RuntimeMain(argc, argv);
 }
-#elif defined(MKW_IOS_EMBEDDED)
-// The launcher's app owns main() and UIApplicationMain; src/ios/dragoon_engine.cpp calls RuntimeMain on a thread of its own.
+#elif defined(__APPLE__) && TARGET_OS_IPHONE && defined(MKW_IOS_EMBEDDED)
+// Only for SDL_SetMainReady below: this branch never defines main() itself, so SDL_main.h's usual
+// main()->SDL_main rename (harmless here either way) stays off to say so.
+#define SDL_MAIN_HANDLED
+#include <SDL3/SDL_main.h>
+namespace {
+// The iOS twin of ApplyAndroidLaunchEnvironment just above (docs/ios.md step 2: "do the same for
+// iOS") - the launcher writes the same NAME=value launch.env shape (BRAWL_ONLINE_CORE,
+// BRAWL_SD_VOLATILE_WRITES, the per-game sd.raw/codes/boot file) to its own ApplicationDataDirectory
+// before starting the engine, since the embedded engine shares the launcher's one process/sandbox -
+// no cross-process Os.setenv gap like Android's native-bridge case, but a file is still simpler
+// than a wide C-ABI call per variable, and keeps both platforms' launchers writing the same format.
+//
+// One app run plays session after session in one process: each start's file is the whole of its
+// variables, so the last session's names are unset first and this file's values always win (a
+// replay's BRAWL_ONLINE_REPLAY_COMM, an online game's BRAWL_ONLINE_CORE, are not left for the next).
+std::vector<std::string>& IOSLaunchEnvironmentNames() {
+    static std::vector<std::string> names;
+    return names;
+}
+
+void ApplyIOSEmbeddedLaunchEnvironment() {
+    for (const std::string& name : IOSLaunchEnvironmentNames()) unsetenv(name.c_str());
+    IOSLaunchEnvironmentNames().clear();
+    std::ifstream file(RuntimeConfigFile::ApplicationDataDirectory() / "launch.env");
+    std::string line;
+    while (std::getline(file, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto equals = line.find('=');
+        if (line.empty() || line[0] == '#' || equals == std::string::npos || equals == 0) continue;
+        const std::string name = line.substr(0, equals);
+        setenv(name.c_str(), line.c_str() + equals + 1, 1);
+        IOSLaunchEnvironmentNames().push_back(name);
+    }
+}
+}  // namespace
+
+// EmissaryBridge_Start, on the launcher's main thread before the session's thread starts (nothing of the
+// engine's runs then): this start's variables (launch.env) and settings (Config.toml: the disc, the video
+// settings, the control device), which the launcher wrote for it. What RuntimeConfigFile::Get() read
+// before is an earlier session's, or from before the launcher wrote the file.
+extern "C" void EmissaryBridge_FinishRun() {
+    FinishRunForClose();
+}
+
+extern "C" void EmissaryBridge_PrepareSession() {
+    ApplyIOSEmbeddedLaunchEnvironment();
+    RuntimeConfigFile::Mutable() = RuntimeConfigFile::LoadConfigFile();
+    TouchPad::ReloadSelected();
+}
+
+// Embedded iOS: the engine runs inside the launcher app's own process, which already called
+// UIApplicationMain itself (as any normal iOS app does) - unlike the standalone branch just
+// below, this build must NOT go through SDL_main.h's main()->UIApplicationMain->SDL_main chain,
+// since UIApplicationMain can only run once per process and the launcher already owns it.
+// Entry point for the launcher's bridge (EmissaryBridge.h, the iOS twin of DolphinBridge.h) to
+// call directly on a thread it manages, after handing the engine a UIWindowScene to create its
+// window in - see Aurora_SetIOSHostWindowScene (lib/window.cpp) and SDL3's
+// SDL_PROP_WINDOW_CREATE_WINDOWSCENE_POINTER, which lets SDL_CreateWindowWithProperties create
+// its window inside an existing scene instead of making its own UIApplication/UIWindow.
+extern "C" __attribute__((visibility("default"))) int EmissaryBridge_Run(int argc, char** argv) {
+    // The session's variables and settings are in place already (EmissaryBridge_PrepareSession).
+    // SDL_main.h's macro chain (main()->UIApplicationMain->SDL_main) is what normally calls this for us - skipped
+    // here on purpose (the launcher already owns UIApplicationMain), so SDL_Init refuses otherwise ("did you
+    // include SDL_main.h in the file containing your main() function?", seen on device as every Play attempt
+    // instantly exiting with no crash log: aurora_initialize's SDL_Init failed before anything else started).
+    SDL_SetMainReady();
+    return RuntimeMain(argc, argv);
+}
 #elif defined(__APPLE__) && TARGET_OS_IPHONE
-// SDL_main.h renames this to SDL_main and supplies the real main(), which runs UIApplicationMain first.
+// iOS has no traditional process entry point of its own: SDL_main.h's macro renames this to
+// SDL_main and supplies the real main(), which calls UIApplicationMain and only then this, from
+// inside a UIKit application's run loop (SDL_UIKitRunApp) - without it, SDL's window/event
+// backend never finishes initializing ("Application didn't initialize properly, did you include
+// SDL_main.h ...?").
 #include <SDL3/SDL_main.h>
 int main(int argc, char** argv) {
     return RuntimeMain(argc, argv);

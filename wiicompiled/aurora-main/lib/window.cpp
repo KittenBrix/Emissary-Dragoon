@@ -41,7 +41,8 @@ void mac_background_app() noexcept;  // window_mac.mm, not built for iOS (no App
 #include <pthread.h>
 
 namespace {
-// Set by the embedded-iOS launcher (runtime/src/ios/dragoon_engine.cpp) before starting the engine, so create_window below hands SDL the launcher's
+// Set by the embedded-iOS host (runtime/src/ios/EmissaryBridge.cpp, or dragoon_engine.cpp in a Dragoon build)
+// before starting the engine, so create_window below hands SDL the launcher's
 // own UIWindowScene instead of SDL defaulting to "the active window scene"
 // (SDL_PROP_WINDOW_CREATE_WINDOWSCENE_POINTER's documented default - fine for the standalone
 // WiiCompiled.app, where the engine's own UIApplication only ever has the one scene it created
@@ -494,6 +495,7 @@ bool create_window(AuroraBackend backend) {
         "Failed to set {}: {}", SDL_PROP_WINDOW_CREATE_WINDOWSCENE_POINTER, SDL_GetError());
   }
 #endif
+  gpu::load_custom_vulkan_driver();
   g_window = SDL_CreateWindowWithProperties(props);
   if (g_window == nullptr) {
     Log.error("Failed to create window: {}", SDL_GetError());
@@ -822,7 +824,7 @@ void set_display_mode(AuroraDisplayMode mode) {
   // SDL's window/fullscreen-mode calls below touch UIKit (UIWindow/UIView) directly, which iOS requires happen on
   // the main thread - true in both builds that reach here: the standalone WiiCompiled.app (where this already runs
   // on the main thread, since SDL itself owns UIApplicationMain there) and the embedded build (where
-  // dragoon_engine.cpp runs the whole engine, this included, on its own detached background thread, including
+  // EmissaryBridge_Start (dragoon_engine.cpp) runs the whole engine, this included, on its own detached background thread, including
   // calls from HandleEvents' F11 toggle at runtime, not just startup). Hop to the main thread only when not
   // already on it - dispatch_sync onto the thread already running deadlocks.
   if (!pthread_main_np()) {

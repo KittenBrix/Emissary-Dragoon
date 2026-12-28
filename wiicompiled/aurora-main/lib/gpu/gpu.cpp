@@ -1,4 +1,8 @@
 #include "gpu.hpp"
+#if defined(AURORA_ADRENOTOOLS)
+#include <adrenotools/driver.h>
+#include <dlfcn.h>
+#endif
 #include "shader.hpp"
 
 #include <algorithm>
@@ -22,6 +26,7 @@
 #include <aurora/render_size_limits.hpp>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_vulkan.h>
 
@@ -190,7 +195,6 @@ Texture create_texture(const SDL_GPUTextureCreateInfo& info, const char* label) 
     }
     return nullptr;
   }
-#if defined(SDL_PLATFORM_IOS)
   // A new render target holds whatever its memory last held (Metal clears nothing): on a 3 GB iPad 9 that was a freed
   // ImGui font atlas, shown full screen when a display copy or frame buffer was presented before its first draw.
   // Clear each new one to black once, in a command buffer of its own submitted ahead of any that draws into it.
@@ -208,7 +212,6 @@ Texture create_texture(const SDL_GPUTextureCreateInfo& info, const char* label) 
       SDL_SubmitGPUCommandBuffer(cmd);
     }
   }
-#endif
   auto texture = std::make_shared<TextureObject>();
   texture->handle = handle;
   texture->format = info.format;
@@ -1991,6 +1994,43 @@ static void log_foreign_modules(const char* when) noexcept {
 #endif
 }
 
+void load_custom_vulkan_driver() noexcept {
+#if defined(AURORA_ADRENOTOOLS)
+  static bool done = false;
+  if (done) {
+    return;
+  }
+  done = true;
+  const char* path = std::getenv("AURORA_VULKAN_DRIVER");
+  if (path == nullptr || *path == '\0') {
+    return;
+  }
+  const std::string full(path);
+  const size_t slash = full.rfind('/');
+  if (slash == std::string::npos) {
+    Log.error("AURORA_VULKAN_DRIVER must be a full path: {}", full);
+    return;
+  }
+  const std::string dir = full.substr(0, slash + 1);
+  const std::string name = full.substr(slash + 1);
+  // The hook libraries (libmain_hook.so, ...) sit next to the driver unless AURORA_VULKAN_HOOKS names their folder.
+  const char* hooksEnv = std::getenv("AURORA_VULKAN_HOOKS");
+  std::string hooks = hooksEnv != nullptr && *hooksEnv != '\0' ? std::string(hooksEnv) : dir;
+  if (hooks.back() != '/') {
+    hooks += '/';
+  }
+  void* handle = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, nullptr, hooks.c_str(), dir.c_str(),
+                                            name.c_str(), nullptr, nullptr);
+  if (handle == nullptr) {
+    Log.error("Custom Vulkan driver {} failed to load (dlerror: {}); using the system driver", full,
+              dlerror() != nullptr ? dlerror() : "none");
+    return;
+  }
+  SDL_SetPointerProperty(SDL_GetGlobalProperties(), "WiiCompiled.vulkan.loader_handle", handle);
+  Log.info("Custom Vulkan driver loaded: {}", full);
+#endif
+}
+
 // ---- the Vulkan pipeline cache file ----
 
 // SDL_GPU's Vulkan pipelines go through a VkPipelineCache seeded from UserData/Cache/vulkan_pipeline_cache.bin
@@ -2164,7 +2204,29 @@ bool initialize(AuroraBackend auroraBackend) {
                                                     "vulkan_pipeline_cache.bin")
                                 : std::string();
     SDL_SetHint("WiiCompiled.vulkan.pipeline_cache_file", g_vkPipelineCachePath.c_str());
+#if defined(__ANDROID__)
+    // SDL's Vulkan backend refuses a device without shaderClipDistance unless told it isn't needed, and no Mali GPU
+    // has it (Pixel 7's Mali-G710: "SDL_HINT_GPU_DRIVER vulkan unsupported!" at start). aurora's shaders never write
+    // a clip distance, so it is turned off here: Adreno phones are unaffected, Mali ones can start.
+    const SDL_PropertiesID createProps = SDL_CreateProperties();
+    SDL_SetBooleanProperty(createProps, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, (formats & SDL_GPU_SHADERFORMAT_MSL) != 0);
+    SDL_SetBooleanProperty(createProps, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, (formats & SDL_GPU_SHADERFORMAT_SPIRV) != 0);
+    SDL_SetBooleanProperty(createProps, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, gfx_flag("debug"));
+    SDL_SetBooleanProperty(createProps, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false);
+    if (driver != nullptr) {
+      SDL_SetStringProperty(createProps, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, driver);
+    }
+    // aurora's shaders are SPIR-V 1.3 (glslang for Vulkan 1.1, shader.cpp), but SDL makes a Vulkan 1.0 instance unless
+    // asked: SPIR-V 1.3 under Vulkan 1.0 is invalid (the validation layer: VUID-VkShaderModuleCreateInfo-pCode-08737),
+    // which Mali tolerated and Adreno (Galaxy S24 Ultra) answered with the character select's icons not drawing.
+    SDL_GPUVulkanOptions vulkanOptions{};
+    vulkanOptions.vulkan_api_version = (1u << 22) | (1u << 12);  // VK_MAKE_VERSION(1, 1, 0)
+    SDL_SetPointerProperty(createProps, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_OPTIONS_POINTER, &vulkanOptions);
+    g_device = SDL_CreateGPUDeviceWithProperties(createProps);
+    SDL_DestroyProperties(createProps);
+#else
     g_device = SDL_CreateGPUDevice(formats, gfx_flag("debug"), driver);
+#endif
     if (g_device == nullptr) {
       Log.error("Failed to create the SDL_GPU device ({}): {}", driver ? driver : "any", SDL_GetError());
       return false;

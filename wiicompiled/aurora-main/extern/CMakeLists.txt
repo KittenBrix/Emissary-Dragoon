@@ -300,11 +300,20 @@ if (AURORA_ENABLE_GX)
       URL https://github.com/ocornut/imgui/archive/refs/tags/v1.92.2b.tar.gz
       URL_HASH SHA256=da3d453cce74e0fb3d67f8d798a2a8d04fcaf0b33ce0e0131d0695dfc4f64191
       DOWNLOAD_EXTRACT_TIMESTAMP FALSE
-      # The SDL_GPU backend's transfer buffer after its device objects are recreated (the patch's comment).
+      # The SDL_GPU backend's transfer buffer after its device objects are recreated, and its Metal shaders
+      # on iOS (the patch's comments).
       PATCH_COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/../cmake/imgui-sdlgpu3-transfer-buffer.cmake"
       EXCLUDE_FROM_ALL
     )
     FetchContent_MakeAvailable(imgui)
+    # Again on a source fetched before the patch changed (a kept build folder): the script skips what is done.
+    execute_process(COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/../cmake/imgui-sdlgpu3-transfer-buffer.cmake"
+                    WORKING_DIRECTORY "${imgui_SOURCE_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+    if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
+      # DIAG (temporary): the backend's atlas textures in the log (the script's comment).
+      execute_process(COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/../cmake/imgui-sdlgpu3-diag.cmake"
+                      WORKING_DIRECTORY "${imgui_SOURCE_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+    endif ()
 
     add_library(imgui STATIC
       ${imgui_SOURCE_DIR}/imgui.cpp
