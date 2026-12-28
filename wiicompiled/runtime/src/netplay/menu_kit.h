@@ -9,6 +9,7 @@
 
 #include <aurora/imgui.h>
 #include <dolphin/pad.h>
+#include "touch_pad.h"
 #include <imgui.h>
 #include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_gamepad.h>
@@ -118,6 +119,19 @@ inline Nav ReadNav(bool typing = false) {
             SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000)
             held |= kR;
     }
+    // The on-screen controls (a tablet's touch controller) navigate the menus as a controller does: they are no SDL
+    // gamepad, and the game's own pad is blocked while a menu is open.
+    if (TouchPad::Held t; TouchPad::GetHeld(&t)) {
+        if ((t.buttons & PAD_BUTTON_UP) || t.stickY > 80) held |= kUp;
+        if ((t.buttons & PAD_BUTTON_DOWN) || t.stickY < -80) held |= kDown;
+        if ((t.buttons & PAD_BUTTON_LEFT) || t.stickX < -80) held |= kLeft;
+        if ((t.buttons & PAD_BUTTON_RIGHT) || t.stickX > 80) held |= kRight;
+        if (t.buttons & PAD_BUTTON_A) held |= kA;
+        if (t.buttons & PAD_BUTTON_B) held |= kB;
+        if (t.buttons & PAD_BUTTON_START) held |= kStart;
+        if ((t.buttons & PAD_TRIGGER_L) || t.triggerLeft > 128) held |= kL;
+        if ((t.buttons & PAD_TRIGGER_R) || t.triggerRight > 128) held |= kR;
+    }
     const double now = ImGui::GetTime();
     uint32_t pressed = held & ~prevHeld;
     // A held direction repeats, as menus do, faster once it has been held a while (a volume from 0 to 100 in about two
@@ -143,7 +157,7 @@ inline Nav ReadNav(bool typing = false) {
     nav.nextTab = (pressed & kR) != 0;
     nav.confirm = (pressed & (kA | kStart)) || ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter) ||
                   (!typing && ImGui::IsKeyPressed(ImGuiKey_Space));
-    nav.back = (pressed & kB) || ImGui::IsKeyPressed(ImGuiKey_Escape);
+    nav.back = (pressed & kB) || ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_AppBack);  // AppBack: Android's Back
     const ImGuiIO& io = ImGui::GetIO();
     if (io.InputQueueCharacters.Size > 0 || io.MouseWheel != 0 || ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
         ImGui::IsKeyPressed(ImGuiKey_UpArrow) || ImGui::IsKeyPressed(ImGuiKey_DownArrow) || ImGui::IsKeyPressed(ImGuiKey_LeftArrow) ||

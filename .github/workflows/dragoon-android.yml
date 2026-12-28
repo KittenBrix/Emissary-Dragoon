@@ -1,0 +1,220 @@
+# Dragoon for Android (arm64) as the pack the Brawl Online launcher installs: ppo-engine-dragoon-v<version>-android-arm64.zip
+# (docs/dragoon-releases.md). Fork-only. It needs no secrets and none of the game's code: this engine reads the game from
+# the player's disc, and nothing of it is translated here.
+#
+# Published as the GitHub PRERELEASE dragoon-android-v<version>[-<build>] of this repository, with the pack and SHA256SUMS,
+# and a line "Core: <launcher version>" in its notes, which the launcher reads. Launchers pass prereleases over: Dragoon
+# Android promote (dragoon-android-promote.yml) releases it.
+#
+# Runs only when it is started: Actions > Dragoon Android > Run workflow, the launcher repository's robot
+# (tauri-android-auto-release.yml there, off by default), or a pushed tag dragoon-android-v*. Nothing is published unless
+# "Publish" is on, which it isn't by default: a pushed tag only builds.
+#
+# What goes in: this commit, Dragoon at dragoon.lock's commit, and Brawl Online's core from the launcher repository's
+# release android-v<core> (which has the Android changes, so tools/android's patch isn't needed).
+name: Dragoon Android
+# The robot finds the last run for a core by this name.
+run-name: Dragoon Android, core ${{ inputs.app_version || '(newest)' }}, build ${{ inputs.build || '0' }}
+
+on:
+  push:
+    tags: ['dragoon-android-v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version of the engine, such as 0.7.41 or 0.7.41-dev.1 (a preview). Empty: the file VERSION'
+        required: false
+        default: ''
+      build:
+        description: 'Build number of this version (0-99): dragoon-android-v<version>-<n>; 0 makes dragoon-android-v<version>'
+        required: false
+        default: '0'
+      app_version:
+        description: 'Launcher version whose online core goes in. Empty: the newest Android release'
+        required: false
+        default: ''
+      online:
+        description: 'With the online core. Without it only a preview version can be published'
+        type: boolean
+        default: true
+      publish:
+        description: 'Publish the prerelease (off: keep the pack as a workflow artifact for 7 days)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dragoon-android-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  LAUNCHER_REPO: KittenBrix/brawlonline.net
+  # What the engine was first built with. (docs/dragoon-releases.md)
+  NDK: 27.2.12479018
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      app_version: ${{ steps.plan.outputs.app_version }}
+      core_commit: ${{ steps.plan.outputs.core_commit }}
+      dragoon_repo: ${{ steps.plan.outputs.dragoon_repo }}
+      dragoon_commit: ${{ steps.plan.outputs.dragoon_commit }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Tests of the pack's scripts
+        run: python3 -m unittest discover -s tools/ci -p 'test_*.py'
+      - name: The tag, the versions and the pins
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          BUILD: ${{ inputs.build }}
+          APP_VERSION: ${{ inputs.app_version }}
+          ONLINE: ${{ github.event_name == 'push' || inputs.online }}
+          PUBLISH: ${{ inputs.publish || false }}
+        run: |
+          set -euo pipefail
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_EVENT_NAME == push ]]; then
+            tag=$GITHUB_REF_NAME
+          else
+            [[ ${BUILD:=0} =~ ^[0-9]{1,2}$ ]] || { echo "::error::build $BUILD is not 0-99"; exit 1; }
+            tag="dragoon-android-v${VERSION:-$(tr -d '\r\n ' < VERSION)}"
+            [[ $((10#$BUILD)) == 0 ]] || tag="$tag-$((10#$BUILD))"
+          fi
+          version=$(TAG=$tag python3 -c 'import os, sys; sys.path.insert(0, "tools/ci"); import check_pack; print(check_pack.tag_version(os.environ["TAG"]))') ||
+            { echo "::error::$tag is not dragoon-android-v<version>[-<build>]"; exit 1; }
+          if [[ $PUBLISH == true ]]; then
+            [[ $ONLINE == true || $version == *-* ]] ||
+              { echo "::error::$version without the online core: only a preview (such as $version-dev.1) is published without it"; exit 1; }
+            ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" >/dev/null 2>&1 ||
+              { echo "::error::$tag is already released: take the next build number"; exit 1; }
+            # An existing tag would keep its own commit, whatever this run built.
+            there=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2>/dev/null || true)
+            [[ ! $there =~ ^[0-9a-f]{40}$ || $there == "$GITHUB_SHA" ]] ||
+              { echo "::error::the tag $tag exists at another commit, ${there::9}"; exit 1; }
+          fi
+          # The launcher's Android release: the newest one, or the newest build of the version asked for.
+          [[ -z $APP_VERSION || $APP_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::app_version $APP_VERSION is not major.minor.patch"; exit 1; }
+          release=$(gh api "repos/$LAUNCHER_REPO/releases?per_page=100" | jq -r --arg w "${APP_VERSION:+android-v$APP_VERSION}" \
+            '[.[] | select(.draft or .prerelease | not) | .tag_name | select(startswith("android-v")) | select($w == "" or . == $w or startswith($w + "-"))][0] // ""')
+          [[ $release =~ ^android-v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9]+)?$ ]] || { echo "::error::no Android release${APP_VERSION:+ of $APP_VERSION} in $LAUNCHER_REPO"; exit 1; }
+          app_version=${BASH_REMATCH[1]}
+          core_commit=$(gh api "repos/$LAUNCHER_REPO/commits/$release" --jq .sha)
+          dragoon_repo=$(jq -er .repo dragoon.lock)
+          dragoon_commit=$(jq -er .commit dragoon.lock)
+          [[ $dragoon_commit =~ ^[0-9a-f]{40}$ ]] || { echo "::error::dragoon.lock's commit is not a full commit id"; exit 1; }
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "app_version=$app_version"
+            echo "core_commit=$core_commit"
+            echo "dragoon_repo=$dragoon_repo"
+            echo "dragoon_commit=$dragoon_commit"
+          } >> "$GITHUB_OUTPUT"
+          echo "- $tag: core $app_version ($release, ${core_commit::9}; online: $ONLINE), $dragoon_repo ${dragoon_commit::9}; publish: $PUBLISH" >> "$GITHUB_STEP_SUMMARY"
+
+  pack:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      APP_VERSION: ${{ needs.check.outputs.app_version }}
+      ONLINE: ${{ github.event_name == 'push' || inputs.online }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: emissary
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ needs.check.outputs.dragoon_repo }}
+          ref: ${{ needs.check.outputs.dragoon_commit }}
+          path: dragoon
+          persist-credentials: false
+      - name: Tools
+        run: |
+          set -euo pipefail
+          command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -yq ninja-build; }
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android
+          sdkmanager=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -1)
+          yes | "$sdkmanager" --licenses >/dev/null || true
+          "$sdkmanager" --install "ndk;$NDK" >/dev/null
+          test -f "$ANDROID_HOME/ndk/$NDK/build/cmake/android.toolchain.cmake"
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/$NDK" >> "$GITHUB_ENV"
+      # Its files the core's build needs, stamped with the version, as the desktop releases fetch them.
+      - name: Brawl Online's core
+        if: env.ONLINE == 'true'
+        env:
+          CORE_COMMIT: ${{ needs.check.outputs.core_commit }}
+        run: |
+          python3 emissary/tools/fetch_brawl_online.py "$RUNNER_TEMP/core" --repo "https://github.com/$LAUNCHER_REPO.git" \
+            --commit "$CORE_COMMIT" --app-version "$APP_VERSION"
+          echo "BRAWL_ONLINE_ROOT=$RUNNER_TEMP/core" >> "$GITHUB_ENV"
+      - name: Build and pack
+        env:
+          DRAGOON_DIR: ${{ github.workspace }}/dragoon
+          BUILD: ${{ github.workspace }}/build
+        run: emissary/tools/android/build-dragoon-engine.sh
+      - name: Check the pack
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir out && cp build/pack/*.zip out/
+          [[ $(ls out | wc -l) == 1 ]]
+          online=; [[ $ONLINE != true ]] || online=--online
+          python3 emissary/tools/ci/check_pack.py out/*.zip --tag "$TAG" --core "$APP_VERSION" $online
+          (cd out && sha256sum -- *.zip | tee SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dragoon-android
+          path: out/
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: [check, pack]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write   # gh release create
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dragoon-android
+          path: out
+      - name: Publish the prerelease
+        working-directory: out
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+          APP_VERSION: ${{ needs.check.outputs.app_version }}
+          DRAGOON: ${{ needs.check.outputs.dragoon_repo }} ${{ needs.check.outputs.dragoon_commit }}
+          ONLINE: ${{ inputs.online }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          {
+            echo "Dragoon $VERSION for Brawl Online's Android app (arm64, Android 11 or newer). Install it in the app:"
+            echo "Settings > Game client. It interprets the game's code, so it is slower than Emissary."
+            [[ $ONLINE == true ]] || printf '\nBuilt without the online core: it plays offline only.\n'
+            printf '\nBuilt from %s, with %s.\n' "$GITHUB_SHA" "$DRAGOON"
+            # The launcher reads this line (crates/engine_seam/src/releases.rs): keep it when editing.
+            printf '\nCore: %s\n' "$APP_VERSION"
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Dragoon $VERSION for Android (core $APP_VERSION)" \
+            --prerelease --latest=false --notes-file "$RUNNER_TEMP/notes.md" -- *.zip SHA256SUMS
+          echo "- published the prerelease $TAG; Dragoon Android promote releases it" >> "$GITHUB_STEP_SUMMARY"

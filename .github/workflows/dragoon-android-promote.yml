@@ -1,0 +1,58 @@
+# Makes a Dragoon Android prerelease (dragoon-android.yml) a release, which is what launchers offer (docs/dragoon-releases.md).
+# Started by a person after trying the pack, or by the launcher repository's tauri-android-promote.yml after the soak time
+# while its switch is on (off by default). It checks the assets again, then clears the prerelease flag and nothing else.
+# To take a release back, mark it a prerelease again by hand: launchers then offer the one before.
+name: Dragoon Android promote
+# The launcher's robot finds the last run for a tag by this name.
+run-name: Dragoon Android promote ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'The prerelease to release, such as dragoon-android-v0.7.41'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dragoon-android-promote
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write   # the prerelease flag
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check it again
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import os, sys; sys.path.insert(0, "tools/ci"); import check_pack; print(check_pack.tag_version(os.environ["TAG"]))') ||
+            { echo "::error::$TAG is not a Dragoon Android tag"; exit 1; }
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG")
+          [[ $(jq -r .prerelease <<<"$release") == true ]] || { echo "::error::$TAG is not a prerelease"; exit 1; }
+          pack="ppo-engine-dragoon-v$version-android-arm64.zip"
+          names=$(jq -r '[.assets[].name] | sort | join(" ")' <<<"$release")
+          want=$(printf '%s\n' "$pack" SHA256SUMS | jq -Rrs 'split("\n") | map(select(. != "")) | sort | join(" ")')
+          [[ $names == "$want" ]] || { echo "::error::$TAG has the assets [$names], expected exactly [$want]"; exit 1; }
+          core=$(jq -r '.body // ""' <<<"$release" | tr -d '\r' | sed -n 's/^Core: *//p' | head -1)
+          [[ $core =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::the notes of $TAG have no line 'Core: <version>'"; exit 1; }
+          mkdir "$RUNNER_TEMP/rel"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/rel"
+          (cd "$RUNNER_TEMP/rel" && [[ $(wc -l < SHA256SUMS) -eq 1 ]] && grep -qF "$pack" SHA256SUMS && sha256sum -c SHA256SUMS) ||
+            { echo "::error::SHA256SUMS doesn't match the pack"; exit 1; }
+          online=--online; [[ $version != *-* ]] || online=
+          python3 tools/ci/check_pack.py "$RUNNER_TEMP/rel/$pack" --tag "$TAG" --core "$core" $online
+      - name: Release it
+        run: |
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest=false
+          echo "- $TAG released: launchers offer it from now on" >> "$GITHUB_STEP_SUMMARY"

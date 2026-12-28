@@ -45,6 +45,14 @@
 #include <utility>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#include <cerrno>
+#endif
+#endif
+
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
@@ -66,6 +74,30 @@ namespace DragoonBackend {
 namespace {
 
 constexpr uint32_t kReturnSentinel = 0xFFFFFFFCu;
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+// iOS: no JIT (no executable memory), always dragoon-interp. A process there has too little address space for the 8 GiB
+// link table of all pcs: one of 1 GiB for 0x80000000-0x9FFFFFFF, where the game's code is. Any other pc, the return
+// sentinel among them, comes back as DRAGOON_INTERPRET, never as a hook.
+constexpr bool kInterpOnly = true;
+constexpr uint32_t kLinkStart = 0x80000000u;
+constexpr uint32_t kLinkCount = 1u << 27;
+constexpr uint32_t kLinkCountRam = 0x14000000u / 4u;   // both memories, 0x80000000-0x93FFFFFF
+constexpr uint32_t kLinkCountMem1 = 0x01800000u / 4u;  // the first one
+uint32_t g_linkCount = kLinkCount;
+// Only pages in use count against the app's memory limit, so this caps what the code can grow to. Half of it is kept
+// from code compiled ahead; when all is used, everything is dropped and compiled again, a stutter. Not measured on a
+// device (BRAWL_DRAGOON_MEMORY_MB changes it).
+constexpr uint64_t kCodeMemory = 128ull << 20;
+constexpr uint64_t kLeastCodeMemory = 48ull << 20;  // the engine wants more than 4 MiB for each thread, at most 8
+#else
+#if defined(__x86_64__) || defined(_M_X64)
+constexpr bool kInterpOnly = false;
+#else
+constexpr bool kInterpOnly = true;  // the JIT makes x86-64 code only (Android and other arm64 systems)
+#endif
+constexpr uint64_t kCodeMemory = 256ull << 20;
+#endif
 constexpr uint32_t kReasonReturn = 1u;
 constexpr uint32_t kReasonFirstHook = 2u;
 
@@ -1522,9 +1554,19 @@ HookSlot& GetOrCreateSlotLocked(uint32_t addr) {
     return slot;
 }
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+void WarnHook(uint32_t addr) {
+    if (addr - kLinkStart < g_linkCount * 4u) return;
+    RT_LOGF("dragoon", "WARNING: the hook at 0x%08X is outside the interpreter's table: the game's own code runs instead\n", addr);
+}
+#endif
+
 void SyncSlotLocked(const HookSlot& slot) {
     if (!g_engine) return;
     if (slot.active) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        WarnHook(slot.addr);
+#endif
         dragoon_hook_stop(g_engine, slot.addr, slot.reason);
     } else {
         dragoon_unhook(g_engine, slot.addr);
@@ -1627,7 +1669,7 @@ void RunEngineLoop(CpuContext* ctx, uint32_t entryAddr, bool startOriginal, bool
 #endif
 
     for (;;) {
-        if (setReturnSentinel && run->dragoon_pc == kReturnSentinel) {
+        if ((setReturnSentinel || kInterpOnly) && run->dragoon_pc == kReturnSentinel) {
             return;
         }
 
@@ -1641,7 +1683,7 @@ void RunEngineLoop(CpuContext* ctx, uint32_t entryAddr, bool startOriginal, bool
         }
 
         if (ev.kind == DRAGOON_INTERPRET) {
-            if (setReturnSentinel && run->dragoon_pc == kReturnSentinel) {
+            if ((setReturnSentinel || kInterpOnly) && run->dragoon_pc == kReturnSentinel) {
                 return;
             }
             if (g_diag) {
@@ -2293,7 +2335,7 @@ void Initialize() {
     }
 
     g_diag = (std::getenv("BRAWL_DRAGOON_DIAG") != nullptr) || (std::getenv("BRAWL_DRAGOON_STATS") != nullptr);
-    const bool useInterp = (std::getenv("BRAWL_DRAGOON_INTERP") != nullptr);
+    const bool useInterp = kInterpOnly || (std::getenv("BRAWL_DRAGOON_INTERP") != nullptr);
 
     dragoon_options opts{};
     opts.layout.cycles = static_cast<int32_t>(offsetof(CpuContext, dragoon_cycles));
@@ -2306,7 +2348,13 @@ void Initialize() {
     opts.layout.calls = static_cast<int32_t>(offsetof(CpuContext, dragoon_calls));
     opts.user = nullptr;
     opts.fetch = DragoonFetch;
-    opts.memory = 256ull << 20;  // 256 MiB code cache
+    opts.memory = kCodeMemory;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (const char* megabytes = std::getenv("BRAWL_DRAGOON_MEMORY_MB")) {
+        const int value = std::atoi(megabytes);
+        if (value >= static_cast<int>(kLeastCodeMemory >> 20) && value <= 512) opts.memory = static_cast<uint64_t>(value) << 20;
+    }
+#endif
     const unsigned hw = std::thread::hardware_concurrency();
     opts.threads = std::min(8u, std::max(1u, hw / 2u));
     opts.margin = false;
@@ -2445,8 +2493,38 @@ void Initialize() {
             (std::getenv("BRAWL_DRAGOON_NO_LC_FAST") == nullptr) ? &lcWindow : nullptr,
             chains,
             chainCount,
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+            kLinkStart,
+            kLinkCount,
+#endif
         };
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        // What the system gives an app differs: less, step by step, before the game can't start at all. Code without an
+        // entry in the table still runs, one instruction at a time, but a hook there is never seen (WarnHook).
+        dragoon_interp_options attempt = interpOpts;
+        const std::pair<uint32_t, uint64_t> steps[] = {
+            {kLinkCount, opts.memory}, {kLinkCountRam, kLeastCodeMemory}, {kLinkCountMem1, kLeastCodeMemory}};
+        for (const auto& [count, memory] : steps) {
+            attempt.link_count = count;
+            g_linkCount = count;
+            opts.memory = memory;
+            errno = 0;
+            g_engine = dragoon_ppc_interp_memory_new_ex(&opts, &regs, estimates, &mem, &attempt);
+            const int error = errno;
+            RT_LOGF("dragoon", "interpreter %s: %u MiB of address space for the table of 0x%08X-0x%08X, %u MiB for code%s%s\n",
+                    g_engine ? "ready" : "refused", count >> 17, kLinkStart, kLinkStart + count * 4u - 1u,
+                    static_cast<unsigned>(memory >> 20), g_engine ? "" : ": ", g_engine ? "" : std::strerror(error));
+            if (g_engine) break;
+        }
+        RT_LOGF("dragoon", "%zu MiB left before the app's memory limit\n", os_proc_available_memory() >> 20);
+        if (!g_engine) {
+            throw std::runtime_error("The game needs more address space than iOS gives this app (96 MiB in two pieces "
+                                     "were refused). Closing other apps does not help; the app may need the entitlement "
+                                     "com.apple.developer.kernel.extended-virtual-addressing.");
+        }
+#else
         g_engine = dragoon_ppc_interp_memory_new_ex(&opts, &regs, estimates, &mem, &interpOpts);
+#endif
     } else {
         g_engine = dragoon_ppc_memory_new(&opts, &regs, estimates, &mem);
     }
@@ -2822,6 +2900,39 @@ void Shutdown() {
         g_guardedLow = 0;
         g_useGuarded = false;
     }
+}
+
+void ResetForNewSession() {
+    Shutdown();  // its compiler threads, which note code pages, end here
+    {
+        std::lock_guard<std::mutex> lock(g_codePagesMutex);
+        const size_t count = g_codePageCount.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < count; ++i) {
+            g_codePageByIdx[g_codePageMeta[i].pageIdx].store(nullptr, std::memory_order_release);
+        }
+        g_codePageCount.store(0, std::memory_order_release);
+        g_codePageByCanon.clear();
+        g_codePagesOwned.clear();
+    }
+    g_trackedCodeMeta.clear();
+    g_trackedCacheEpoch = 0;
+    g_trackedCacheCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_dirtyHistoryMutex);
+        g_dirtyCodeHistory.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_hooksMutex);
+        const size_t count = g_hookSlotCount.load(std::memory_order_relaxed);
+        g_hookSlotCount.store(0, std::memory_order_release);
+        for (size_t i = 0; i < count; ++i) g_hookSlots[i] = HookSlot{};
+        g_hookByAddr.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_rangesMutex);
+        g_dolTextRanges.clear();
+    }
+    ForgetPristineDolGuards();
 }
 
 void RunCall(CpuContext* ctx, uint32_t target) {

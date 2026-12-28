@@ -1,4 +1,13 @@
 #include <aurora/aurora.h>
+#if defined(__linux__)
+#include <pthread.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+#include <atomic>
+#include <cstdint>
+#endif
 
 #ifdef AURORA_ENABLE_GX
 #include "gfx/common.hpp"
@@ -21,6 +30,11 @@
 
 #include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_thread.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <pthread.h>
+#include <sys/qos.h>
+#endif
 #include <magic_enum.hpp>
 
 #include "system_info.hpp"
@@ -61,6 +75,7 @@ void report_presentation_health(uint32_t reasons) noexcept;
 #endif
 
 namespace aurora {
+void note_worker_tid(int slot) noexcept;  // the worker threads' kernel ids: below, with aurora_worker_tids
 AuroraConfig g_config;
 uint32_t g_sdlCustomEventsStart;
 char g_gameName[4];
@@ -329,6 +344,11 @@ bool run_frame_worker_cycle(gfx::SealedFrame& sealedFrame) noexcept;
 #endif
 
 void frame_worker_main() noexcept {
+#if defined(__linux__)
+  pthread_setname_np(pthread_self(), "aurora-frame");  // per-thread CPU in top / schedstat (Android: all else is "SDLThread")
+#endif
+  note_worker_tid(1);
+  aurora_raise_thread_priority("frame worker");
   {
     std::lock_guard lock(g_frameWorker.mutex);
     g_frameWorker.threadId = std::this_thread::get_id();
@@ -1379,9 +1399,17 @@ PresenterState g_presenter;
 std::atomic<bool> g_presenterStarted{false};
 
 void presenter_main() noexcept {
+#if defined(__linux__)
+  pthread_setname_np(pthread_self(), "aurora-present");  // per-thread CPU in top / schedstat (Android: all else is "SDLThread")
+#endif
+  note_worker_tid(2);
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IOS)
+  aurora_raise_thread_priority("presenter");
+#else
   if (!SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH)) {
     Log.warn("Could not raise the asynchronous presenter thread priority: {}", SDL_GetError());
   }
+#endif
   for (;;) {
     PresentationJob job;
     {
@@ -1764,6 +1792,15 @@ bool begin_frame_impl(bool pumpEvents, ImGuiFramePolicy imguiPolicy, bool* imgui
     // Surface configuration belongs to the render thread; the SDL thread must not reconfigure Dawn
     // while this worker is acquiring or presenting.
     if (!window::is_presentable()) {
+#if defined(SDL_PLATFORM_IOS)
+      // iOS keeps the CAMetalLayer across a trip to the background, and this is the engine's own thread, not
+      // the main one: releasing here makes SDL tear its UIView down off the main thread, which UIKit aborts on
+      // (the game was killed by swiping home). Keep the surface and skip the frame; nothing is submitted while
+      // backgrounded, and the same surface presents again when the app returns.
+      if (gpu::has_surface()) {
+        return false;
+      }
+#endif
       gpu::release_surface();
       return false;
     }
@@ -2368,11 +2405,15 @@ bool run_frame_worker_cycle(gfx::SealedFrame& sealedFrame) noexcept {
   }
   g_frameWorker.cv.notify_all();
 
+  WorkerClock::time_point overlapStart{}, overlapEncoded{}, overlapPublished{};
   if (overlapEncode) {
     // Mutex-free: the producer drains and records the next frame in parallel, taking the renderer
     // mutex per drain, and this phase never takes it.
+    overlapStart = WorkerClock::now();
     presentationJobs = encode_sealed_frame(sealedFrame, ctx);
+    overlapEncoded = WorkerClock::now();
     publish_presentations(std::move(presentationJobs), ctx.interpolationActive);
+    overlapPublished = WorkerClock::now();
     if (imguiNewFrameOwed) {
       // Safe only now: every slot has replayed this frame's ImGui draw lists.
       std::lock_guard gpuLock(g_rendererGpuMutex);
@@ -2385,6 +2426,31 @@ bool run_frame_worker_cycle(gfx::SealedFrame& sealedFrame) noexcept {
     g_frameWorker.cv.notify_all();
   }
 
+  // AURORA_FRAME_WORKER_STATS=1: every 600 cycles, the average time of each stage, the overlapped encode and publish
+  // included (the slow-frame line above leaves them out).
+  static const bool workerStats = std::getenv("AURORA_FRAME_WORKER_STATS") != nullptr;
+  if (workerStats) {
+    const auto msOf = [](WorkerClock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+    static double seal = 0, encode = 0, publish = 0, waitPrepare = 0, prepareNext = 0, overlapEnc = 0, overlapPub = 0;
+    static int cycles = 0;
+    seal += msOf(sealed - cycleStart);
+    encode += msOf(encoded - sealed);
+    publish += msOf(published - encoded);
+    waitPrepare += msOf(prepareStart - published);
+    prepareNext += msOf(WorkerClock::now() - prepareStart) - (overlapEncode ? msOf(overlapPublished - overlapStart) : 0.0);
+    if (overlapEncode) {
+      overlapEnc += msOf(overlapEncoded - overlapStart);
+      overlapPub += msOf(overlapPublished - overlapEncoded);
+    }
+    if (++cycles == 600) {
+      Log.info("Frame worker, 600 cycles avg: seal {:.2f} ms, encode {:.2f}, publish {:.2f}, wait to prepare {:.2f}, "
+               "prepare next {:.2f}, overlapped encode {:.2f}, overlapped publish {:.2f}",
+               seal / cycles, encode / cycles, publish / cycles, waitPrepare / cycles, prepareNext / cycles,
+               overlapEnc / cycles, overlapPub / cycles);
+      seal = encode = publish = waitPrepare = prepareNext = overlapEnc = overlapPub = 0;
+      cycles = 0;
+    }
+  }
   record_frame_telemetry();
   return true;
 }
@@ -2616,6 +2682,30 @@ void aurora_set_frame_worker_wait_callback(AuroraFrameWorkerWaitCallback callbac
 void aurora_wait_for_frame_worker() { aurora::wait_for_frame_worker(); }
 // Wait until the GX thread has decoded everything submitted so far (gx_worker.hpp); no-op when it is off. For runtime
 // code about to reuse memory it handed to GX by pointer.
+// The kernel thread ids of Aurora's worker threads (0 GX decoding, 1 frame worker, 2 presenter), as each starts: Android's
+// performance hint session takes them with the game thread (runtime android_perf_hint.cpp), since a rollback's state load
+// and every frame wait on them (aurora_gx_sync, the frame worker), so a scheduler that leaves them on slow cores slows
+// the game thread too. 0: not started (or not Linux).
+namespace aurora {
+static std::atomic<int32_t> g_workerTids[3]{};
+void note_worker_tid(int slot) noexcept {
+#if defined(__linux__)
+  if (slot >= 0 && slot < 3)
+    g_workerTids[slot].store(static_cast<int32_t>(::syscall(SYS_gettid)), std::memory_order_release);
+#else
+  (void)slot;
+#endif
+}
+} // namespace aurora
+extern "C" int aurora_worker_tids(int32_t* out, int max) {
+  int n = 0;
+  for (const auto& tid : aurora::g_workerTids) {
+    const int32_t value = tid.load(std::memory_order_acquire);
+    if (value > 0 && n < max)
+      out[n++] = value;
+  }
+  return n;
+}
 extern "C" void aurora_gx_sync() { aurora::gx::worker::sync(); }
 // An ordering point, not a wait: everything recorded so far is decoded before anything recorded after (drained; with
 // the GX thread on, handed to it in order). What GXDrawDone does for a copy that only needs FIFO order, without
@@ -3078,3 +3168,21 @@ void aurora_set_metalfx_spatial(bool enabled) { aurora::g_metalfxRequested.store
 bool aurora_get_metalfx_spatial() { return aurora::g_metalfxRequested.load(); }
 bool aurora_is_metalfx_spatial_supported() { return aurora::g_metalfxSupported.load(); }
 AuroraMetalFXStatus aurora_get_metalfx_status() { return aurora::g_metalfxStatus.load(); }
+
+extern "C" void aurora_raise_thread_priority(const char* name) {
+#if defined(__APPLE__) && TARGET_OS_IOS
+  // QoS, as Apple asks (SDL's high priority is a fixed SCHED_RR priority, which takes the thread out of QoS): the class
+  // the main thread's UI work has. Game Mode (iOS 18) favours these threads further.
+  const int result = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+  if (result != 0) {
+    aurora::Log.warn("Could not raise the {} thread to user-interactive QoS: error {}", name ? name : "?", result);
+  }
+#elif defined(__ANDROID__)
+  // setpriority(nice -10), which Android allows an app's own threads (its display thread runs at -8, audio at -16).
+  if (!SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH)) {
+    aurora::Log.warn("Could not raise the {} thread's priority: {}", name ? name : "?", SDL_GetError());
+  }
+#else
+  (void)name;
+#endif
+}
