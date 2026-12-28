@@ -207,6 +207,15 @@ if(MKW_DRAGOON)
         set(DRAGOON_CARGO ${CMAKE_COMMAND} -E env "SDKROOT=${MKW_IOS_SDK}" "DRAGOON_CC=${CMAKE_C_COMPILER}"
             "IPHONEOS_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}" ${CARGO_EXECUTABLE})
         set(DRAGOON_CARGO_TARGET --target aarch64-apple-ios)
+    elseif(MKW_PLATFORM_ANDROID)
+        # DRAGOON_DIR needs tools/ios/dragoon-ios.patch: without it dragoon-x64 is built for arm64 too, and fails.
+        if(NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+            message(FATAL_ERROR "MKW_DRAGOON on Android is arm64-v8a only: on x86_64 Dragoon needs AVX2, which emulators hide")
+        endif()
+        set(DRAGOON_LIBRARY "${DRAGOON_TARGET}/aarch64-linux-android/release/libdragoon_capi.a")
+        # AR: a Mac's own ar makes archives of ELF objects without an index, which the NDK's linker refuses.
+        set(DRAGOON_CARGO ${CMAKE_COMMAND} -E env "DRAGOON_CC=${CMAKE_C_COMPILER}" "AR=${CMAKE_AR}" ${CARGO_EXECUTABLE})
+        set(DRAGOON_CARGO_TARGET --target aarch64-linux-android)
     endif()
     add_custom_target(dragoon_build
         COMMAND ${DRAGOON_CARGO} build --quiet --release --package dragoon-capi ${DRAGOON_CARGO_TARGET} --target-dir ${DRAGOON_TARGET}
@@ -221,6 +230,8 @@ if(MKW_DRAGOON)
         set_target_properties(dragoon PROPERTIES INTERFACE_LINK_LIBRARIES "ws2_32;userenv;ntdll;bcrypt")
     elseif(MKW_PLATFORM_LINUX)
         set_target_properties(dragoon PROPERTIES INTERFACE_LINK_LIBRARIES "dl;pthread;m")
+    elseif(MKW_PLATFORM_ANDROID)
+        set_target_properties(dragoon PROPERTIES INTERFACE_LINK_LIBRARIES "dl;m")
     endif()
     add_dependencies(dragoon dragoon_build)
 endif()

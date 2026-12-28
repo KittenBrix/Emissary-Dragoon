@@ -44,10 +44,10 @@ there. Neither can be compared with 3004f02, whose tests do not compile there. L
   tried if that is refused.
 - The lean window's views are made with `vm_remap`, as iOS apps have no `memfd` or usable `shm_open`. The window's tests
   pass with this code on macOS.
-- `tools/ios/build-dragoon-engine.sh` makes one static library with a single exported function, and
+- `tools/ios/build-dragoon-engine.sh` makes one static library with two exported functions, and
   `tools/ios/test-app` is a small app around it.
 
-`docs/ios-port-status.md` has the details and the gaps: one game for each start of the app, no touch controls, no online
+`docs/ios-port-status.md` has the details and the gaps: a second game in one run is untried, no touch controls in the test app, no online
 play, an untuned size for the code's memory.
 
 ## Questions

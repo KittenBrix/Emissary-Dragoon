@@ -84,7 +84,7 @@ Then press Play, or start it from the Mac, which shows the engine's output until
 xcrun devicectl device process launch --console --terminate-existing --device $DEVICE $ID -- -Play
 ```
 
-One game for each run of the app: close the app before the next one.
+A second game in the same run of the app has never been tried. If it fails, close the app before the next one.
 
 ## The logs
 

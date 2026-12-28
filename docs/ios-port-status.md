@@ -101,10 +101,10 @@ The [test app's steps](../tools/ios/test-app/README.md) cover these.
 
 ## Known gaps
 
-- **One game per app run.** A second `start` returns `PPO_ENGINE_UNAVAILABLE`. The runtime keeps state that a new game
-  would inherit; Emissary's iOS port resets it piece by piece, partly in code Dragoon does not have.
-- If the game's thread hangs while closing, nothing ends it: `on_exit` never comes.
-- No touch controls: `PPO_ENGINE_TOUCH` is ignored.
+- **A second game in one app run is written but has never run.** The sessions are Emissary's `EmissaryBridge.cpp` now,
+  and `DragoonBackend::ResetForNewSession` forgets the last game's code pages and hooks.
+- Touch controls need the app's part: `ppo_engine_dragoon_input` (`src/ios/dragoon_input.h`) takes the pad's state and
+  SDL events. The launcher's overlay calls only Emissary's functions so far, and the test app has none.
 - `set_log` gives the lines of the runtime's `console.log` as level 2, since they have no level of their own. The
   function must not print to stdout or stderr: during a game those are the runtime's pipe, so the line would come back.
 - Built without Brawl Online's core (`BRAWL_ONLINE_ROOT`), so there is no online play. Emissary's port needs a patch to

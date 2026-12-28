@@ -91,7 +91,11 @@ uint32_t g_linkCount = kLinkCount;
 constexpr uint64_t kCodeMemory = 128ull << 20;
 constexpr uint64_t kLeastCodeMemory = 48ull << 20;  // the engine wants more than 4 MiB for each thread, at most 8
 #else
+#if defined(__x86_64__) || defined(_M_X64)
 constexpr bool kInterpOnly = false;
+#else
+constexpr bool kInterpOnly = true;  // the JIT makes x86-64 code only (Android and other arm64 systems)
+#endif
 constexpr uint64_t kCodeMemory = 256ull << 20;
 #endif
 constexpr uint32_t kReasonReturn = 1u;
