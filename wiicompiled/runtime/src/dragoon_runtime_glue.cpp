@@ -190,6 +190,11 @@ void RefreshPristineDolGuards(uint32_t start, uint32_t bytes) {
     }
 }
 
+void ForgetPristineDolGuards() {
+    g_pristineSnapshotted = false;
+    std::memset(g_mkwGuestCodePatched, 0, sizeof(g_mkwGuestCodePatched));
+}
+
 int FindGuardedFunctionIndex(uint32_t addr) noexcept {
     return FindGuardIndex(addr);
 }
@@ -407,6 +412,8 @@ void ResetPristine(uint32_t start, uint32_t end) {
 void RecordPatch(uint32_t, uint32_t) {}
 void Reapply(uint32_t, uint32_t) {}
 bool Active() { return g_active.load(std::memory_order_acquire); }
+void ForgetFillSites(uint32_t, uint32_t) {}  // no sites are kept here
+void ResetForNewSession() { g_active.store(false, std::memory_order_release); }
 void ReleaseBaked() {}
 
 void RunPatched(CpuContext* ctx, uint32_t address) {
@@ -446,3 +453,4 @@ bool SetSwitchState(const std::vector<uint8_t>&) {
 }
 
 }  // namespace GuestCodePatch
+extern "C" void GuestCodePatchResetForNewSession() { GuestCodePatch::ResetForNewSession(); }

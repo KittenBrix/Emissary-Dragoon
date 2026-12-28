@@ -30,6 +30,9 @@
 #include "guest_thread_guard.h"
 #include "touch_pad.h"
 #include "dvd_root.h"
+#if MKW_DRAGOON
+#include "dragoon_backend.h"
+#endif
 #include <filesystem>
 
 // main.cpp (only compiled in under MKW_IOS_EMBEDDED, see the #elif branch beside the standalone iOS main()).
@@ -46,6 +49,22 @@ extern "C" void EmissaryBridge_PrepareSession();  // main.cpp
 extern "C" void EmissaryBridge_FinishRun();  // main.cpp: a window close's teardown (FinishRunForClose)
 static void ResetEngineForNewSession();  // below
 
+static void SessionThread(EmissaryBridge_ExitCallback on_exit) {
+    // argc/argv carry nothing real: config comes from env vars and launch.env
+    // (ApplyIOSEmbeddedLaunchEnvironment, main.cpp), the same convention Android's SDL_main(argc, argv) call
+    // already uses - GameActivity never passes real CLI args either.
+    GuestThreadGuard::NewSession();  // this thread is the game's now, not the last session's
+    static char program_name[] = "WiiCompiled";
+    char* argv[] = {program_name, nullptr};
+    const int exit_code = EmissaryBridge_Run(1, argv);
+    // Returned by itself (the game's main returned, or a fatal error ended it): its window is shut already
+    // (RuntimeMain, on the main thread); what the next session needs reset is reset here.
+    EmissaryBridge_FinishRun();
+    ResetEngineForNewSession();
+    g_running.store(false);
+    if (on_exit != nullptr) on_exit(exit_code);
+}
+
 bool EmissaryBridge_Start(void* window_scene, EmissaryBridge_ExitCallback on_exit) {
     bool expected = false;
     if (!g_running.compare_exchange_strong(expected, true)) return false;  // already running
@@ -57,21 +76,22 @@ bool EmissaryBridge_Start(void* window_scene, EmissaryBridge_ExitCallback on_exi
 
     Aurora_SetIOSHostWindowScene(window_scene);
     g_onExit = on_exit;
-    std::thread([on_exit]() {
-        // argc/argv carry nothing real: config comes from env vars and launch.env
-        // (ApplyIOSEmbeddedLaunchEnvironment, main.cpp), the same convention Android's SDL_main(argc, argv) call
-        // already uses - GameActivity never passes real CLI args either.
-        GuestThreadGuard::NewSession();  // this thread is the game's now, not the last session's
-        static char program_name[] = "WiiCompiled";
-        char* argv[] = {program_name, nullptr};
-        const int exit_code = EmissaryBridge_Run(1, argv);
-        // Returned by itself (the game's main returned, or a fatal error ended it): its window is shut already
-        // (RuntimeMain, on the main thread); what the next session needs reset is reset here.
-        EmissaryBridge_FinishRun();
-        ResetEngineForNewSession();
+#if MKW_DRAGOON
+    // A std::thread's stack is 512 KiB on iOS: too little where guest calls nest through Dragoon's hooks.
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, 8u << 20);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_t thread{};
+    const int failed = pthread_create(&thread, &attributes, [](void*) -> void* { SessionThread(g_onExit); return nullptr; }, nullptr);
+    pthread_attr_destroy(&attributes);
+    if (failed != 0) {
         g_running.store(false);
-        if (on_exit != nullptr) on_exit(exit_code);
-    }).detach();
+        return false;
+    }
+#else
+    std::thread(SessionThread, on_exit).detach();
+#endif
     return true;
 }
 
@@ -101,9 +121,15 @@ static void ResetEngineForNewSession() {
     SleepTimersResetForNewSession();
     VIResetForNewSession();
     GuestCodePatchResetForNewSession();
+#if MKW_BRAWL_ONLINE_CORE || !MKW_DRAGOON
     BrawlOnlineUiResetForNewSession();
+#endif
     Fiber::GuestFiberManager::AbandonForNewSession();
     AudioBackend::Instance().Shutdown();
+#if MKW_DRAGOON
+    // Last: nothing above runs guest code, and nothing after this may.
+    DragoonBackend::ResetForNewSession();
+#endif
 }
 
 extern "C" [[noreturn]] void EmissaryBridge_EndSession(int exit_code) {

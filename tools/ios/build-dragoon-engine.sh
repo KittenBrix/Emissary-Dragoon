@@ -4,7 +4,8 @@
 #   DRAGOON_DIR  a Dragoon checkout at 3004f02 with tools/ios/dragoon-ios.patch applied
 #   BUILD        the build folder (default: build-ios)
 #   VERSION      the engine's version (default: 0.0.0-ios)
-# The result is $BUILD/engine: libppo_engine_dragoon.a, whose only exported symbol is ppo_engine_dragoon, and
+# The result is $BUILD/engine: libppo_engine_dragoon.a, whose only exported symbols are ppo_engine_dragoon and
+# ppo_engine_dragoon_input (src/ios/dragoon_input.h), and
 # engine-assets/, the files the runtime reads (the launcher's runtime_dir), link-flags.txt for the app's link, and version.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -45,7 +46,7 @@ rm -rf engine && mkdir -p engine/engine-assets
 # One object with every other symbol hidden (common symbols can't be: -fno-common above): Emissary's library, in the same app, has nearly all of the same names.
 all=()
 while read -r archive; do all+=("$archive"); done <<<"$archives"
-echo _ppo_engine_dragoon > engine/exports.txt
+printf '%s\n' _ppo_engine_dragoon _ppo_engine_dragoon_input > engine/exports.txt
 xcrun --sdk iphoneos ld -r -arch arm64 -platform_version ios $min "$(xcrun --sdk iphoneos --show-sdk-version)" \
   -exported_symbols_list engine/exports.txt -force_load libWiiCompiled.a "${all[@]}" -o engine/ppo_engine_dragoon.o
 rm -f engine/libppo_engine_dragoon.a

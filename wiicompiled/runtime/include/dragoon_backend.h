@@ -15,6 +15,10 @@ void Initialize();
 // Tear down the Dragoon engine (optional, on clean shutdown).
 void Shutdown();
 
+// The iOS app's next game in this process: Shutdown, and everything learned about the last game's code and hooks is
+// forgotten, so Initialize starts as in a new process. No guest code may run after it until then.
+void ResetForNewSession();
+
 // Record a text section loaded from main.dol (for optional precompilation / diagnostics).
 void NoteDolTextRange(uint32_t start, uint32_t size);
 
@@ -53,6 +57,7 @@ void LogStats();
 
 // Pristine DOL guard tracking for native HLE bodies (g3d_native, g3d_calc, mtx, axfx, gecko_handler).
 void SnapshotPristineDolGuards();
+void ForgetPristineDolGuards();
 void RefreshPristineDolGuards(uint32_t start, uint32_t bytes);
 int FindGuardedFunctionIndex(uint32_t addr) noexcept;
 bool IsGuardedFunctionPatched(uint32_t addr);

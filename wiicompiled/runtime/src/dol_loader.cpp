@@ -66,6 +66,10 @@ namespace DragoonBackend {
 uint32_t DolEntryPoint() { return g_dolEntryPoint; }
 }  // namespace DragoonBackend
 
+// The iOS app's next game (EmissaryBridge.cpp): InitializeDataSections loads main.dol each time it is called, so there
+// is nothing to start over here, unlike in the translator's version.
+extern "C" void ResetDataSections() {}
+
 extern "C" void InitializeDataSections() {
     const std::filesystem::path dvdRoot = RuntimeConfigFile::ResolvedDvdRoot();
     std::vector<uint8_t> dol;

@@ -2898,6 +2898,39 @@ void Shutdown() {
     }
 }
 
+void ResetForNewSession() {
+    Shutdown();  // its compiler threads, which note code pages, end here
+    {
+        std::lock_guard<std::mutex> lock(g_codePagesMutex);
+        const size_t count = g_codePageCount.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < count; ++i) {
+            g_codePageByIdx[g_codePageMeta[i].pageIdx].store(nullptr, std::memory_order_release);
+        }
+        g_codePageCount.store(0, std::memory_order_release);
+        g_codePageByCanon.clear();
+        g_codePagesOwned.clear();
+    }
+    g_trackedCodeMeta.clear();
+    g_trackedCacheEpoch = 0;
+    g_trackedCacheCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_dirtyHistoryMutex);
+        g_dirtyCodeHistory.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_hooksMutex);
+        const size_t count = g_hookSlotCount.load(std::memory_order_relaxed);
+        g_hookSlotCount.store(0, std::memory_order_release);
+        for (size_t i = 0; i < count; ++i) g_hookSlots[i] = HookSlot{};
+        g_hookByAddr.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_rangesMutex);
+        g_dolTextRanges.clear();
+    }
+    ForgetPristineDolGuards();
+}
+
 void RunCall(CpuContext* ctx, uint32_t target) {
     RunEngineLoop(ctx, target, /*startOriginal=*/false, /*setReturnSentinel=*/true);
 }
