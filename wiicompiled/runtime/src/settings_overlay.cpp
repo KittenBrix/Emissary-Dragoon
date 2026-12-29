@@ -2203,6 +2203,10 @@ void UpdateStartupPress() {
     pressed = pressed || (SDL_GetKeyboardFocus() != nullptr && keys != nullptr &&
                           (keys[SDL_SCANCODE_RETURN] || keys[SDL_SCANCODE_SPACE] || keys[SDL_SCANCODE_KP_ENTER]));
     pressed = pressed || (SDL_GetMouseFocus() != nullptr && (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK) != 0);
+    // The phone's on-screen controller: A or Start (a build without the online core waits for a press here).
+    if (TouchPad::Held touch; !pressed && TouchPad::GetHeld(&touch)) {
+        pressed = (touch.buttons & (PAD_BUTTON_A | PAD_BUTTON_START)) != 0;
+    }
     if (pressed) NotifyStrapInputAccepted();
 }
 
